@@ -58,6 +58,13 @@ local function ScopeLabel(scope)
     return scope == "quest" and "Quest" or scope == "map" and "Map" or "Quest/map"
 end
 
+-- Quest icon methods invoked directly inside Nx.Map:Update() belong to both
+-- map and quest views so map-only sessions account for their frame cost.
+local DUAL_SCOPE_REASONS = {
+    ["quest-icons-update"] = true,
+    ["quest-offer-icons-update"] = true,
+}
+
 local function ReasonScope(reason)
     if reason:match("^map%-") or reason:match("^travel%-") then return "map" end
     return "quest"
@@ -66,6 +73,7 @@ end
 local function MatchesScope(reason, scope, entry)
     scope = NormalizeScope(scope)
     if scope == "all" then return true end
+    if DUAL_SCOPE_REASONS[reason] then return true end
     if reason == "manual-mark" then
         return entry and (entry.scope == scope or entry.scope == "all")
     end
@@ -210,12 +218,13 @@ function Profiler:SetLimit(value)
     Nx.prt("Quest/map profiler saved-entry limit: %d", store.limit)
 end
 
-function Profiler:Record(reason, elapsedMS, memoryKB, mapRefreshes, duplicates, label, scope)
+function Profiler:Record(reason, elapsedMS, memoryKB, mapRefreshes, duplicates, label, scope, ctx)
     local store = GetProfileStore()
     if not store or not store.enabled then return end
     AddBoundedEntry(store, {
         reason = Truncate(reason or "event", 48),
         label = label and Truncate(label, 48) or nil,
+        ctx = ctx and Truncate(ctx, 96) or nil,
         scope = scope or ReasonScope(reason or "event"),
         sessionKey = self.sessionKey,
         savedAt = time and time() or 0,
@@ -262,15 +271,37 @@ function Profiler:Clear(scope)
         end
     end
     if scope ~= "map" and Catalog() then Catalog():ResetRefreshDiagnostics() end
+    if scope ~= "quest" then self:ResetMapTelemetry() end
     Nx.prt("%s profiler saved data cleared", ScopeLabel(scope))
 end
 
 -- Timings are inclusive: parent and child durations overlap. No protected
 -- Blizzard methods are wrapped. Failed original calls propagate without pcall.
 
+local function BuildSlowMapContext()
+    local m = Nx.Map and Nx.Map.GetMap and Nx.Map:GetMap(1)
+    if not m then return nil end
+    local d = m._diag
+    local mode = m.View3DActive and ("3D(sub=" .. tostring(Nx.db and Nx.db.profile and Nx.db.profile.Map and Nx.db.profile.Map.View3DSub or 3) .. ")") or "2D"
+    local moving = (m.StepTime and m.StepTime ~= 0 or m.Scrolling) and 1 or 0
+    local poiNow = (d and d.lastPoiRefreshAt and GetTime and (GetTime() - d.lastPoiRefreshAt) < 0.05) and 1 or 0
+    local tiles = d and d.miniTiles or 0
+    local gx, gy = d and d.miniGridX or 0, d and d.miniGridY or 0
+    return format("map=%d %s scale=%.2f mini=%d(%dx%d) mov=%d poi=%d",
+        m.MapId or 0, mode, m.ScaleDraw or 0, tiles, gx, gy, moving, poiNow)
+end
+
 local function MeasureCall(profiler, reason, scope, mapRefreshes, original, ...)
-    if not profiler.active or not profiler.activeScopes[scope] then return original(...) end
-    local isMap = scope == "map"
+    if not profiler.active then return original(...) end
+    local dual = DUAL_SCOPE_REASONS[reason]
+    if dual then
+        if not profiler.activeScopes.map and not profiler.activeScopes.quest then
+            return original(...)
+        end
+    elseif not profiler.activeScopes[scope] then
+        return original(...)
+    end
+    local isMap = scope == "map" or (dual and profiler.activeScopes.map and not profiler.activeScopes.quest)
     local startMS = SafeNowMS()
     local startMemory = not isMap and SafeMemoryKB() or nil
     local results = Pack(original(...))
@@ -297,7 +328,8 @@ local function MeasureCall(profiler, reason, scope, mapRefreshes, original, ...)
         summary.lastSampleMS = finishedMS
         summary.samples = summary.samples + 1
         local memoryDelta = startMemory and endMemory and endMemory - startMemory or nil
-        profiler:Record(reason, elapsedMS, memoryDelta, mapRefreshes, nil)
+        local ctx = (isMap and elapsedMS >= profiler.slowThreshold) and BuildSlowMapContext() or nil
+        profiler:Record(reason, elapsedMS, memoryDelta, mapRefreshes, nil, nil, nil, ctx)
     end
     return unpack(results, 1, results.n)
 end
@@ -328,9 +360,24 @@ function Profiler:InstallMapHooks()
         "UpdateOverlay", "UpdateMiniFrames", "MinimapUpdate",
         "UpdateInstanceMap", "UpdateAreaLabels", "DrawContinentsPOIs",
         "RouteQuests", "Route", "RouteOptimize",
+        "Finish3D", "MoveContinents", "ResetIcons", "HideExtraIcons",
+        "UpdateGroup", "DrawGarrisonPlots", "UpdatePlyrHistory",
+        "UpdateZonePOIs", "MinimapUpdateEnd",
     }
     for _, name in ipairs(names) do
         self:WrapMethod(map, name, "map-" .. name, nil)
+    end
+    if type(map) == "table" and type(map.Guide) == "table" then
+        self:WrapMethod(map.Guide, "UpdateZonePOIIcons", "map-GuideZonePOIs", nil)
+    end
+    if type(Nx.HUD) == "table" then
+        self:WrapMethod(Nx.HUD, "Update", "map-HUDUpdate", nil)
+    end
+    if type(Nx.Com) == "table" then
+        self:WrapMethod(Nx.Com, "UpdateIcons", "map-ComUpdateIcons", nil)
+    end
+    if type(Nx.Notes) == "table" then
+        self:WrapMethod(Nx.Notes, "UpdateIcons", "map-NotesUpdateIcons", nil)
     end
     for _, name in ipairs({ "MakePath", "FindConnection", "FindFlight", "FindCrossContinent" }) do
         self:WrapMethod(Nx.Travel, name, "travel-" .. name, nil)
@@ -348,6 +395,7 @@ function Profiler:InstallQuestHooks()
     self:WrapMethod(quest, "RecordQuests", "record-quests", nil)
     self:WrapMethod(quest, "RecordQuestsLog", "record-quests-log", nil)
     self:WrapMethod(quest, "UpdateIcons", "quest-icons-update", nil)
+    self:WrapMethod(quest, "UpdateQuestOfferIcons", "quest-offer-icons-update", nil)
     if type(quest.Watch) == "table" then
         self:WrapMethod(quest.Watch, "UpdateList", "watch-list-update", nil)
         self:WrapMethod(quest.Watch, "Update", "watch-update", nil)
@@ -493,6 +541,7 @@ local function ReportLabel(reason)
         ["record-quests-log"] = "Quest log scan",
         ["map-icons-update"] = "Quest icons and objective areas (earlier capture)",
         ["quest-icons-update"] = "Quest icons and objective areas",
+        ["quest-offer-icons-update"] = "Quest offer icons",
         ["catalog-full-rebuild"] = "Quest catalog snapshot",
         ["catalog-map-rebuild"] = "Quest catalog map index",
         ["watch-list-update"] = "Watch list rebuild",
@@ -522,6 +571,19 @@ local function ReportLabel(reason)
         ["map-RouteQuests"] = "Map quest route",
         ["map-Route"] = "Map route",
         ["map-RouteOptimize"] = "Map route optimization",
+        ["map-Finish3D"] = "3D sub-quad sync",
+        ["map-MoveContinents"] = "Continent tile layout",
+        ["map-ResetIcons"] = "Icon pool reset",
+        ["map-HideExtraIcons"] = "Unused icon hiding",
+        ["map-UpdateGroup"] = "Group/raid markers",
+        ["map-DrawGarrisonPlots"] = "Garrison plots",
+        ["map-UpdatePlyrHistory"] = "Player trail",
+        ["map-GuideZonePOIs"] = "Guide zone POIs",
+        ["map-NotesUpdateIcons"] = "Notes map icons",
+        ["map-UpdateZonePOIs"] = "Zone POI fetch & draw",
+        ["map-HUDUpdate"] = "HUD arrow update",
+        ["map-ComUpdateIcons"] = "Com player icons",
+        ["map-MinimapUpdateEnd"] = "Minimap finalize",
         ["travel-MakePath"] = "Travel path calculation",
         ["travel-FindConnection"] = "Travel connection search",
         ["travel-FindFlight"] = "Flight path search",
@@ -544,6 +606,64 @@ end
 -- here so all windows, exports and options use the same scoped measurements.
 function Profiler:GetStore()
     return GetProfileStore()
+end
+
+function Profiler:ResetMapTelemetry()
+    local m = Nx.Map and Nx.Map.GetMap and Nx.Map:GetMap(1)
+    if m and type(m._diag) == "table" then
+        for k in pairs(m._diag) do m._diag[k] = nil end
+    end
+end
+
+function Profiler:GetMapTelemetry()
+    local m = Nx.Map and Nx.Map.GetMap and Nx.Map:GetMap(1)
+    if not m then return nil end
+    local d = m._diag or {}
+    local frames3D = 0
+    if type(m.Frames3D) == "table" then
+        for _ in pairs(m.Frames3D) do frames3D = frames3D + 1 end
+    end
+    local layerPools, layerPinsAlloc, layerPinsActive = 0, 0, 0
+    if type(m.LayerPinFrms) == "table" then
+        for _, pool in pairs(m.LayerPinFrms) do
+            layerPools = layerPools + 1
+            layerPinsAlloc = layerPinsAlloc + #pool
+            layerPinsActive = layerPinsActive + max(0, (pool.Next or 1) - 1)
+        end
+    end
+    local function poolCounts(t)
+        if type(t) ~= "table" then return 0, 0 end
+        return #t, max(0, (t.Next or 1) - 1)
+    end
+    local iconAlloc, iconActive = poolCounts(m.IconFrms)
+    local wqAlloc, wqActive = poolCounts(m.IconWQFrms)
+    local lineAlloc, lineActive = poolCounts(m.LineFrms)
+    return {
+        mapId = m.MapId or 0,
+        scale = m.ScaleDraw or 0,
+        view3D = m.View3DActive == true,
+        view3DSub = (Nx.db and Nx.db.profile and Nx.db.profile.Map and Nx.db.profile.Map.View3DSub) or 3,
+        visible = (m.Frm and m.Frm:IsVisible()) == true,
+        moving = (m.StepTime and m.StepTime ~= 0 or m.Scrolling) == true,
+        miniTiles = d.miniTiles or 0,
+        miniGridX = d.miniGridX or 0,
+        miniGridY = d.miniGridY or 0,
+        miniAlloc = type(m.MiniFrms) == "table" and #m.MiniFrms or 0,
+        frames3D = frames3D,
+        layerPools = layerPools,
+        layerPinsAlloc = layerPinsAlloc,
+        layerPinsActive = layerPinsActive,
+        iconAlloc = iconAlloc, iconActive = iconActive,
+        wqAlloc = wqAlloc, wqActive = wqActive,
+        lineAlloc = lineAlloc, lineActive = lineActive,
+        miniHit = d.miniHit or 0, miniMiss = d.miniMiss or 0,
+        tileHit = d.tileHit or 0, tileMiss = d.tileMiss or 0,
+        labelHit = d.labelHit or 0, labelMiss = d.labelMiss or 0,
+        finish3DSkip = d.finish3DSkip or 0, finish3DRun = d.finish3DRun or 0,
+        layerHit = d.layerHit or 0, layerRebuild = d.layerRebuild or 0,
+        lineHit = d.lineHit or 0, lineRebuild = d.lineRebuild or 0,
+        poiRefreshes = d.poiRefreshes or 0,
+    }
 end
 
 function Profiler:ImportEarlierMapCapture()
@@ -644,6 +764,7 @@ function Profiler:PrintHelp(scope)
     Nx.prt("|cffffd200Reports and comparisons|r")
     Nx.prt("%sreport — open the diagnostics overview", prefix)
     Nx.prt("%sexport — open the full report; Select report, then Ctrl+C", prefix)
+    Nx.prt("/carb profiler hud [on|off] — toggle the live map/tile monitor strip")
     Nx.prt("%sbaseline set [label] — save a reference capture", prefix)
     Nx.prt("%sbaseline status / clear — inspect or remove the reference", prefix)
     Nx.prt("|cffffd200Maintenance|r")
@@ -680,6 +801,12 @@ function Profiler:HandleCommand(argument, scope)
             Nx.prt("%s profiler baseline: %s", ScopeLabel(scope), baseline and "set" or "not set")
         elseif subcommand == "set" then self:CaptureBaseline(label, scope)
         else self:CaptureBaseline(rest, scope) end
+    elseif command == "hud" or command == "monitor" then
+        if self.ToggleHUD then
+            local arg = lower(Trim(rest))
+            local state = arg == "on" and true or arg == "off" and false or nil
+            self:ToggleHUD(state)
+        end
     elseif command == "selftest" then self:RunSelfTest()
     else self:PrintHelp(scope) end
     if self.RefreshDisplay then self:RefreshDisplay() end
@@ -689,7 +816,7 @@ local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("PLAYER_LOGIN")
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:SetScript("OnEvent", function(_, event, addonName)
-    if event == "PLAYER_LOGIN" or addonName == "Carbonite.Quests" or addonName == "Carbonite" then
+    if event == "PLAYER_LOGIN" or addonName == "Carbonite.Quests" or addonName == "Carbonite.Notes" or addonName == "Carbonite" then
         Profiler:ImportEarlierMapCapture()
         Profiler:InstallMapHooks()
         Profiler:InstallQuestHooks()

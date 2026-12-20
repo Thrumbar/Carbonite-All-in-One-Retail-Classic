@@ -526,7 +526,9 @@ function Renderer:Render(map, drawNonGuide)
                 if enabled and #layer.pins > 0 then
                     local isDynamic = cls.alphaNear or cls.dynamic
                     local layerSig = viewSig .. "|" .. tostring(layer.version) .. "|" .. tostring(frameLvl or 0)
+                    local diag = map._diag
                     if isDynamic or pool._sig ~= layerSig then
+                        if diag then diag.layerRebuild = (diag.layerRebuild or 0) + 1 end
                         pool.Used = max(pool.Used or 0, (pool.Next or 1) - 1)
                         pool.Next = 1
                         if mode == "WP" then
@@ -537,6 +539,8 @@ function Renderer:Render(map, drawNonGuide)
                             renderZR(map, layer, cls, frameLvl, pool)
                         end
                         pool._sig = isDynamic and nil or layerSig
+                    elseif diag then
+                        diag.layerHit = (diag.layerHit or 0) + 1
                     end
                 else
                     if (pool.Next or 1) > 1 or (pool.Used or 0) > 0 then
@@ -557,6 +561,7 @@ function Renderer:Render(map, drawNonGuide)
         map._rendererLineSig = nil
         lineHitsCount = 0
     elseif map._rendererLineSig ~= lineSig then
+        if map._diag then map._diag.lineRebuild = (map._diag.lineRebuild or 0) + 1 end
         if map.LineFrms then
             map.LineFrms.Used = max(map.LineFrms.Used or 0, (map.LineFrms.Next or 1) - 1)
             map.LineFrms.Next = 1
@@ -578,6 +583,7 @@ function Renderer:Render(map, drawNonGuide)
             map.LineFrms.Next = map._lastLineNext or 1
         end
         lineHitsCount = map._lastLineHitsCount or 0
+        if map._diag then map._diag.lineHit = (map._diag.lineHit or 0) + 1 end
     end
 
     -- Legacy quirk preserved: zone 85 (Orgrimmar pre-Cata) seeded

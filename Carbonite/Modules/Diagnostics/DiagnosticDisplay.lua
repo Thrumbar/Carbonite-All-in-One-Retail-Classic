@@ -201,7 +201,7 @@ function Profiler:BuildReport(scope, snapshot)
     local function Add(text) lines[#lines + 1] = text or "" end
     local function Section(title) Add(); Add(title); Add() end
     Add("CARBONITE " .. string.upper(data.label) .. " DIAGNOSTICS")
-    Add("Snapshot: " .. data.updated .. " | Report format: 6")
+    Add("Snapshot: " .. data.updated .. " | Report format: 7")
     Section("OVERVIEW")
     Add("Recording state: " .. StateText(data))
     if not data.available then Add(data.nextStep); return concat(lines, "\n") end
@@ -230,6 +230,46 @@ function Profiler:BuildReport(scope, snapshot)
         }
         for _, field in ipairs(fields) do Add(field[1] .. ": " .. Number(data.catalog[field[2]])) end
         Add("Catalog activity is counted even while optional timing capture is stopped.")
+    end
+    local tel = data.scope ~= "quest" and self.GetMapTelemetry and self:GetMapTelemetry() or nil
+    if tel then
+        local function pct(hit, miss)
+            local tot = hit + miss
+            return tot > 0 and format("%.1f%% (%d/%d)", hit / tot * 100, hit, tot) or "n/a"
+        end
+        Section("MAP & TILE TELEMETRY — live snapshot")
+        Add(format("View: Map %d | Mode: %s | Scale: %.2f | Visible: %s | Moving: %s",
+            tel.mapId, tel.view3D and ("3D (sub=" .. tel.view3DSub .. ")") or "2D",
+            tel.scale, tel.visible and "Yes" or "No", tel.moving and "Yes" or "No"))
+        Add(format("Mini tiles: %d (%dx%d grid) | Pools: Mini %d | Frames3D %d | LayerPins %d/%d (%d layers) | Icons %d/%d | WQ %d/%d | Lines %d/%d",
+            tel.miniTiles, tel.miniGridX, tel.miniGridY, tel.miniAlloc, tel.frames3D,
+            tel.layerPinsActive, tel.layerPinsAlloc, tel.layerPools,
+            tel.iconActive, tel.iconAlloc, tel.wqActive, tel.wqAlloc, tel.lineActive, tel.lineAlloc))
+        Add(format("Cache hit rates — Mini: %s | ZoneTiles: %s | AreaLabels: %s | Finish3D skip: %s",
+            pct(tel.miniHit, tel.miniMiss), pct(tel.tileHit, tel.tileMiss),
+            pct(tel.labelHit, tel.labelMiss), pct(tel.finish3DSkip, tel.finish3DRun)))
+        Add(format("Renderer cache — Layers: %s | Lines: %s | POI_Cache refreshes: %d",
+            pct(tel.layerHit, tel.layerRebuild), pct(tel.lineHit, tel.lineRebuild), tel.poiRefreshes))
+    end
+    if data.scope ~= "quest" and self.summaries["map-Update"] and self.summaries["map-Update"].calls > 0 then
+        local upd = self.summaries["map-Update"]
+        local childKeys = {
+            "map-UpdateWorld", "map-MoveContinents", "map-UpdateZones", "map-UpdateInstanceMap",
+            "map-UpdateWorldMap", "map-MinimapUpdate", "map-DrawContinentsPOIs", "map-DrawGarrisonPlots",
+            "map-UpdatePlyrHistory", "map-UpdateIcons", "map-UpdateAreaLabels", "map-UpdateGroup",
+            "map-ResetIcons", "map-HideExtraIcons", "map-Finish3D", "map-UpdateTargets",
+            "map-UpdateTracking", "map-DrawTracking", "map-GuideZonePOIs", "map-NotesUpdateIcons",
+            "map-UpdateZonePOIs", "map-HUDUpdate", "map-ComUpdateIcons", "map-MinimapUpdateEnd",
+            "quest-icons-update", "quest-offer-icons-update",
+        }
+        local childMS = 0
+        for _, k in ipairs(childKeys) do
+            local s = self.summaries[k]
+            if s then childMS = childMS + s.totalMS end
+        end
+        local selfMS = max(0, upd.totalMS - childMS)
+        Add(format("Estimated unwrapped map-Update self time: %.3f ms avg (%.1f ms total, %.1f%% of map-Update)",
+            selfMS / upd.calls, selfMS, upd.totalMS > 0 and (selfMS / upd.totalMS * 100) or 0))
     end
     Section("FUNCTION TIMINGS — largest single calls first")
     for index, row in ipairs(data.rows) do
@@ -293,11 +333,12 @@ function Profiler:BuildReport(scope, snapshot)
     Section("RETAINED SAMPLES — technical detail")
     Add("Sequence | Run | Session time (ms) | Function | Duration (ms) | Lua heap change (KB)")
     for _, entry in ipairs(data.entries) do
-        Add(format("%d | %s | %d | %s | %s | %s%s", tonumber(entry.sequence) or 0,
+        Add(format("%d | %s | %d | %s | %s | %s%s%s", tonumber(entry.sequence) or 0,
             entry.sessionKey == self.sessionKey and "current" or "earlier",
             tonumber(entry.sessionAt) or 0, tostring(entry.reason or "unknown"),
             Number(entry.ms, 3), Number(entry.memKB, 2),
-            entry.label and " | Marker: " .. entry.label or ""))
+            entry.label and " | Marker: " .. entry.label or "",
+            entry.ctx and " | Context: " .. entry.ctx or ""))
     end
     Add(); Add("END OF REPORT")
     return concat(lines, "\n")
@@ -310,6 +351,7 @@ local function CommandRows(scope)
         { prefix .. "off", "Stop recording" },
         { prefix .. "report", "Open the diagnostics window" },
         { prefix .. "export", "Open the copyable full report" },
+        { "/carb profiler hud", "Toggle the live map/tile monitor strip" },
         { prefix .. "status", "Print recording state and sample count" },
         { prefix .. "mark [label]", "Label a moment while recording" },
         { prefix .. "baseline set [label]", "Save an idle reference" },
@@ -345,6 +387,8 @@ function Profiler:GetOptionsConfig(scope)
             "Recording starts stopped after every reload.", function() return not Data().available end),
         open = Button(5, "Open diagnostics window", function() self:OpenReport(scope) end,
             "See the overview, ranked functions, comparisons, help and export."),
+        hud = Button(5.5, "Toggle live monitor strip", function() self:ToggleHUD() end,
+            "Show or hide the compact live map/tile monitor while playing."),
         metricsHeading = { type = "header", name = "This session", order = 6 },
         calls = Description(7, function() return "Measured function calls: " .. Data().calls end),
         slow = Description(8, function() return format("Slow calls (at least %d ms): %d", self.slowThreshold, Data().slowCalls) end),
@@ -429,17 +473,26 @@ local function Button(parent, label, width, action)
     return button
 end
 
+local function GetDiagTooltip()
+    return (Nx and Nx.TooltipText) or _G.GameTooltip
+end
+
 local function Tooltip(region, text)
     region:EnableMouse(true)
     region:SetScript("OnEnter", function(self)
-        local tooltip = _G.GameTooltip
+        local tooltip = GetDiagTooltip()
         if not tooltip then return end
         tooltip:SetOwner(self, "ANCHOR_RIGHT")
         tooltip:ClearLines()
         tooltip:AddLine(text, 1, 1, 1, true)
         tooltip:Show()
     end)
-    region:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+    region:SetScript("OnLeave", function(self)
+        local tooltip = GetDiagTooltip()
+        if tooltip and (not tooltip.IsOwned or tooltip:IsOwned(self)) then
+            tooltip:Hide()
+        end
+    end)
 end
 
 local function NewCanvas(frame)
@@ -790,6 +843,11 @@ function Profiler:OpenReport(scope, view)
         frame.footer:SetJustifyH("LEFT")
         SetFont(frame.footer, 13)
         frame.footer:SetTextColor(unpack(SECONDARY))
+        local hudBtn = Button(frame, "Live monitor", 112, function()
+            Profiler:ToggleHUD()
+        end)
+        hudBtn:SetPoint("BOTTOMRIGHT", -242, 16)
+        Tooltip(hudBtn, "Toggle the compact live map/tile monitor strip (/carb profiler hud).")
         local selectReport = Button(frame, "Select report", 122, function()
             frame.view = "export"
             Profiler:RenderDisplay()
@@ -809,7 +867,8 @@ function Profiler:OpenReport(scope, view)
         end)
         frame:SetScript("OnHide", function()
             frame.editBox:ClearFocus()
-            if _G.GameTooltip then _G.GameTooltip:Hide() end
+            local tooltip = Nx and Nx.TooltipText
+            if tooltip and tooltip:IsShown() then tooltip:Hide() end
         end)
         if type(_G.UISpecialFrames) == "table" then
             _G.UISpecialFrames[#_G.UISpecialFrames + 1] = frame:GetName()
@@ -820,4 +879,119 @@ function Profiler:OpenReport(scope, view)
     frame.exportScroll:SetVerticalScroll(0)
     frame:Show()
     self:RefreshDisplay()
+end
+
+-- Compact toggleable live map/tile monitor strip (updates at 2 Hz only while shown).
+function Profiler:ToggleHUD(force)
+    local hud = self.hudFrame
+    if not hud then
+        hud = CreateFrame("Frame", "CarboniteDiagnosticHUD", UIParent)
+        hud:SetSize(560, 44)
+        hud:SetPoint("TOP", UIParent, "TOP", 0, -40)
+        hud:SetFrameStrata("DIALOG")
+        hud:SetMovable(true)
+        hud:EnableMouse(true)
+        hud:SetClampedToScreen(true)
+        hud:RegisterForDrag("LeftButton")
+        hud:SetScript("OnDragStart", function(f) f:StartMoving() end)
+        hud:SetScript("OnDragStop", function(f) f:StopMovingOrSizing() end)
+
+        local bg = hud:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints(hud)
+        bg:SetColorTexture(0.06, 0.08, 0.11, 0.88)
+
+        local border = hud:CreateTexture(nil, "BORDER")
+        border:SetPoint("TOPLEFT", -1, 1)
+        border:SetPoint("BOTTOMRIGHT", 1, -1)
+        border:SetColorTexture(0.28, 0.45, 0.65, 0.65)
+        border:SetDrawLayer("BACKGROUND", -1)
+
+        local line1 = hud:CreateFontString(nil, "OVERLAY")
+        line1:SetPoint("TOPLEFT", 10, -6)
+        line1:SetPoint("TOPRIGHT", -28, -6)
+        line1:SetJustifyH("LEFT")
+        SetFont(line1, 12)
+        hud.line1 = line1
+
+        local line2 = hud:CreateFontString(nil, "OVERLAY")
+        line2:SetPoint("BOTTOMLEFT", 10, 6)
+        line2:SetPoint("BOTTOMRIGHT", -28, 6)
+        line2:SetJustifyH("LEFT")
+        SetFont(line2, 11)
+        line2:SetTextColor(unpack(SECONDARY))
+        hud.line2 = line2
+
+        local close = CreateFrame("Button", nil, hud)
+        close:SetSize(20, 20)
+        close:SetPoint("TOPRIGHT", -4, -4)
+        local closeTxt = close:CreateFontString(nil, "OVERLAY")
+        closeTxt:SetAllPoints(close)
+        SetFont(closeTxt, 12)
+        closeTxt:SetText("x")
+        closeTxt:SetTextColor(0.8, 0.85, 0.9)
+        close:SetScript("OnClick", function() hud:Hide() end)
+
+        hud:SetScript("OnMouseUp", function(_, btn)
+            if btn == "RightButton" then Profiler:OpenReport("map") end
+        end)
+
+        local function pctStr(hit, miss)
+            local tot = hit + miss
+            return tot > 0 and format("%d%%", floor(hit / tot * 100 + 0.5)) or "n/a"
+        end
+
+        local elapsedAcc = 0
+        local function updateHUD()
+            local upd = Profiler.summaries["map-Update"]
+            local avg = (upd and upd.calls > 0) and (upd.totalMS / upd.calls) or 0
+            local peak = upd and upd.maxMS or 0
+            local slow = upd and upd.slowCalls or 0
+            local tel = Profiler.GetMapTelemetry and Profiler:GetMapTelemetry()
+            local recTag = Profiler:IsEnabled("map") and "REC" or "OFF"
+
+            if avg >= Profiler.slowThreshold then
+                line1:SetTextColor(1, 0.42, 0.42)
+            elseif avg >= 4 then
+                line1:SetTextColor(1, 0.80, 0.43)
+            else
+                line1:SetTextColor(0.55, 0.95, 0.65)
+            end
+
+            if tel then
+                local mode = tel.view3D and ("3D s" .. tel.view3DSub) or "2D"
+                line1:SetText(format("[%s] Map: %.2fms (pk %.1f) | %s | ID %d | Sc %.2f | Slow: %d",
+                    recTag, avg, peak, mode, tel.mapId, tel.scale, slow))
+                line2:SetText(format("Mini: %d (%s hit) | Tiles: %s | Layers: %s | Pools: %dM %d/%dP %dWQ",
+                    tel.miniTiles, pctStr(tel.miniHit, tel.miniMiss),
+                    pctStr(tel.tileHit, tel.tileMiss), pctStr(tel.layerHit, tel.layerRebuild),
+                    tel.miniAlloc, tel.layerPinsActive, tel.layerPinsAlloc, tel.wqActive))
+            else
+                line1:SetText(format("[%s] Map: %.2fms (pk %.1f) | Slow: %d", recTag, avg, peak, slow))
+                line2:SetText("Map telemetry unavailable — right-click for full report")
+            end
+        end
+
+        hud:SetScript("OnUpdate", function(_, elapsed)
+            elapsedAcc = elapsedAcc + elapsed
+            if elapsedAcc < 0.5 then return end
+            elapsedAcc = 0
+            updateHUD()
+        end)
+        hud:SetScript("OnShow", function()
+            elapsedAcc = 0
+            updateHUD()
+        end)
+        hud:Hide()
+        self.hudFrame = hud
+    end
+
+    local show = force
+    if show == nil then show = not hud:IsShown() end
+    if show then
+        hud:Show()
+        Nx.prt("Live map monitor shown (drag to move, right-click for report, /carb profiler hud off to hide).")
+    else
+        hud:Hide()
+        Nx.prt("Live map monitor hidden.")
+    end
 end
