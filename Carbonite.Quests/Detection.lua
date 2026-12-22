@@ -93,26 +93,40 @@ end
 
 --------
 
+local function IsSafeReadableString(value)
+    if type(value) ~= "string" then
+        return false
+    end
+    if type(_G.issecretvalue) == "function" and _G.issecretvalue(value) then
+        return false
+    end
+    if type(_G.canaccessvalue) == "function" and not _G.canaccessvalue(value) then
+        return false
+    end
+    return true
+end
+
 function Nx.Quest:RecordQuestAcceptOrFinish()
 
     -- Retail can hand back a "secret" name/GUID for the quest NPC inside
-    -- instances; a bare format()/strsplit on it throws ("secret value ...
-    -- tainted by Carbonite"). Probe the name once and fall back to "?", and
-    -- pcall the GUID parse, matching the guard already in Tooltips.lua.
+    -- instances; check issecretvalue/canaccessvalue before probing length or
+    -- calling strsplit so WoW never logs a blocked secret-value access to
+    -- taint.log, keeping pcall as a fallback guard.
     local giver = UnitName ("npc")
-    if not pcall(function () return giver and #giver end) or giver == nil then
+    if not IsSafeReadableString(giver)
+        or not pcall(function () return #giver end) then
         giver = "?"
     end
 
     local guid = UnitGUID ("npc")
-    if guid then
+    if IsSafeReadableString(guid) then
         local ok, typ, zero, server_id, instance_id, zone_uid, npc_id, spawn_uid = pcall (strsplit, "-", guid)
         if ok then
             if typ == "Player" then
                 giver = "p"
-            elseif typ == "GameObject" then
+            elseif typ == "GameObject" and npc_id then
                 giver = format ("%s#o%x", giver, npc_id)
-            elseif typ == "Creature" then        -- NPC
+            elseif typ == "Creature" and npc_id then        -- NPC
                 giver = format ("%s#%x", giver, npc_id)
             end
         end

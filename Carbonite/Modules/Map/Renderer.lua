@@ -31,19 +31,38 @@ local GetTime = GetTime
 -- commonly hand those out). Detection is inline because pin
 -- instances are pooled — a cache on the pin would survive Release
 -- and mis-route the next user of the same pin.
-local function applyTexture(tex, fTex, color, c2rgb)
+local function applyTexture(tex, f, fTex, color, c2rgb)
     local t = type(tex)
     if t == "string" then
         if tex:sub(1, 6) == "atlas:" then
             fTex:SetAtlas(tex:sub(7))
-        else
+            f._nxTex = nil
+        elseif f._nxTex ~= tex then
             fTex:SetTexture(tex)
+            f._nxTex = tex
         end
-        if color then fTex:SetVertexColor(c2rgb(color)) end
+        if color then
+            if type(color) == "table" or f._nxColor ~= color then
+                fTex:SetVertexColor(c2rgb(color))
+                f._nxColor = (type(color) ~= "table") and color or nil
+                f._nxAlpha = nil
+                f._nxColorDirty = true
+            end
+        end
         return true
     elseif t == "number" then
-        fTex:SetTexture(tex)            -- FileDataID
-        if color then fTex:SetVertexColor(c2rgb(color)) end
+        if f._nxTex ~= tex then
+            fTex:SetTexture(tex)            -- FileDataID
+            f._nxTex = tex
+        end
+        if color then
+            if type(color) == "table" or f._nxColor ~= color then
+                fTex:SetVertexColor(c2rgb(color))
+                f._nxColor = (type(color) ~= "table") and color or nil
+                f._nxAlpha = nil
+                f._nxColorDirty = true
+            end
+        end
         return true
     end
     return false
@@ -54,7 +73,38 @@ local function clipFn(map, kind)
     if kind == "w"    then return map.ClipFrameW end
     if kind == "chop" then return map.ClipFrameWChop end
     if kind == "tl"   then return map.ClipFrameTL end
-    return map.ClipFrameByMapType  -- "map" / default
+    if map.UsesInstanceIconPlacement and map:UsesInstanceIconPlacement() then
+        return map.ClipFrameMF
+    end
+    return map.ClipFrameW  -- "map" / default
+end
+
+local _relCache = {}
+local function buildInstanceRelChecker(map)
+    local viewMapID = map.UpdateMapID or map.MapId
+    if map.IsMapRelevantToInstance
+        and map.IsInstanceDisplayContext
+        and map:IsInstanceDisplayContext(viewMapID) then
+        for k in pairs(_relCache) do
+            _relCache[k] = nil
+        end
+        return viewMapID, _relCache
+    end
+    return nil, nil
+end
+
+local function isPinRelevantCached(map, pin, viewMapID, relCache)
+    local sourceMapID = pin.mapID or pin.MapId
+    if not sourceMapID then
+        return true
+    end
+    local cached = relCache[sourceMapID]
+    if cached ~= nil then
+        return cached
+    end
+    local ok = map:IsMapRelevantToInstance(sourceMapID, viewMapID) and true or false
+    relCache[sourceMapID] = ok
+    return ok
 end
 
 local function computeDockMinimapRect(map, cls)
@@ -134,23 +184,35 @@ local function renderZP(map, layer, cls, frameLvl, pool)
     local dungeonLevel = map.DungeonLevel
     local clsTex = cls.tex
     local clip = clipFn(map, cls.clipKind)
+    local relViewID, relCache = buildInstanceRelChecker(map)
 
     for i = 1, #layer.pins do
+        if pool.Next > 1500 then break end
         local pin = layer.pins[i]
         local pinLevel = pin.level
-        if isPinMapRelevant(map, pin)
-            and ((not pinLevel and dungeonLevel == 0)
-                or pinLevel == dungeonLevel) then
+        if ((not pinLevel and dungeonLevel == 0) or pinLevel == dungeonLevel)
+            and (not relCache or isPinRelevantCached(map, pin, relViewID, relCache)) then
             local f = map:GetLayerPinFrame(pool, frameLvl)
             if clip(map, f, pin.x, pin.y, w, h, 0) then
                 f.NxTip = pin.tip
                 f.NxPin = pin
                 local fTex = f.texture
-                if not applyTexture(pin.tex, fTex, pin.color, c2rgb) then
-                    if clsTex then fTex:SetTexture(clsTex)
-                    else fTex:SetColorTexture(c2rgb(pin.color)) end
+                if not applyTexture(pin.tex, f, fTex, pin.color, c2rgb) then
+                    if clsTex then
+                        if f._nxTex ~= clsTex then
+                            fTex:SetTexture(clsTex)
+                            f._nxTex = clsTex
+                        end
+                    else
+                        fTex:SetColorTexture(c2rgb(pin.color))
+                        f._nxTex = nil
+                        f._nxColorDirty = true
+                    end
                 end
-                if pin.tx1 then fTex:SetTexCoord(pin.tx1, pin.ty1, pin.tx2, pin.ty2) end
+                if pin.tx1 then
+                    fTex:SetTexCoord(pin.tx1, pin.ty1, pin.tx2, pin.ty2)
+                    f._nxCustomTC = true
+                end
             end
         end
     end
@@ -231,89 +293,143 @@ local function renderWP(map, layer, cls, frameLvl, wpScale, wpMin, pool)
     -- pin.w/h are world units already.
     local rawSize = cls.rawSize
     local isGatherLayer = layer.name == "!Ga" or layer.name == "Gather"
-    for i = 1, #layer.pins do
-        local pin = layer.pins[i]
+    local relViewID, relCache = buildInstanceRelChecker(map)
+    local nearFrms
+    local nearCnt = 0
+    if aNear then
+        nearFrms = pool._nearFrms
+        if not nearFrms then
+            nearFrms = {}
+            pool._nearFrms = nearFrms
+        end
+        pool._nearKey = format("%.0f|%.0f", (plyrX or 0) * 0.5, (plyrY or 0) * 0.5)
+    end
+    local pins = layer.pins
+    local numPins = #pins
+    for i = 1, numPins do
+        local pin = pins[i]
         local iconX, iconY = pin.x, pin.y
-        if isPinMapRelevant(map, pin)
-            and (rawSize or fixedInstanceCanvas
+        if (rawSize or fixedInstanceCanvas
                 or (iconX >= visMinX and iconX <= visMaxX
-                and iconY >= visMinY and iconY <= visMaxY)) then
+                and iconY >= visMinY and iconY <= visMaxY))
+            and (not relCache or isPinRelevantCached(map, pin, relViewID, relCache)) then
             local pinLevel = pin.level
-            local levelOK = (not pinLevel and dungeonLevel == 0)
-                or pinLevel == dungeonLevel
-            local hidden = isHiddenByDockMM(mmSX1, mmSY1, mmSX2, mmSY2,
-                                            iconX, iconY, offY,
-                                            map, clipW, clipH, scaleDraw)
-            if levelOK and not hidden then
-                local pinTex = pin.tex
-                local pinIsFrame = type(pinTex) == "table"
-                local f = pinIsFrame and pinTex or map:GetLayerPinFrame(pool, frameLvl)
-                local pw, ph = w, h
-                if rawSize then
-                    if pin.w then pw = pin.w end
-                    if pin.h then ph = pin.h end
-                elseif not isInst then
-                    -- POI / regular WP pins: any per-pin w/h still
-                    -- gets the renderer's icon-scale applied (the
-                    -- legacy semantics that integration pins rely on).
-                    --
-                    -- Skipped on instance / BG maps: Pin.Acquire runs
-                    -- Mixin.Apply, which copies the class's w/h onto
-                    -- the pin instance — so pin.w is truthy for every
-                    -- pin, not just ones that explicitly opted into a
-                    -- per-instance size. On tight-scale instance maps
-                    -- (Scale ≈ 0.039 → ScaleDraw 100+ → wpScale 10+)
-                    -- this branch would immediately clobber the
-                    -- InstanceScale override above with pin.w * scale,
-                    -- producing icons the size of the entire map.
-                    if pin.w then pw = max(pin.w * scale, wpMin) end
-                    if pin.h then ph = max(pin.h * scale, wpMin) end
-                end
-                if clip(map, f, iconX, iconY + offY, pw, ph, 0) then
-                    f.NxTip = pin.tip
-                    -- pin.NXType / pin.NXData override the defaults so
-                    -- pin-based icons can route through the legacy
-                    -- IconOnEnter / IconOnMouseDown dispatcher's category
-                    -- bands (e.g. Quest pins set NXType = 9000+i +
-                    -- NXData = the cur quest, hitting the `t >= 9000`
-                    -- branch that calls Nx.Quest:IconOnEnter).
-                    f.NXType = pin.NXType or 3000
-                    f.NXData = pin.NXData or pin
-                    f.NxPin = pin
-                    if pinIsFrame then
-                        f:SetFrameLevel(frameLevelBase)
-                    else
-                        local fTex = f.texture
-                        if not applyTexture(pinTex, fTex, pin.color, c2rgb) then
-                            if clsTex then fTex:SetTexture(clsTex)
-                            else fTex:SetColorTexture(c2rgb(pin.color)) end
-                        end
-                        if aNear then
-                            local dist = (iconX - plyrX)^2 + (iconY - plyrY)^2
-                            local a = (dist < 306) and aNear or clsAlpha   -- 80 yd^2 * ratio
-                            fTex:SetVertexColor(1, 1, 1, a)
-                        elseif clsAlpha then
-                            fTex:SetVertexColor(1, 1, 1, clsAlpha)
-                        end
-                        if pin.tx1 then fTex:SetTexCoord(pin.tx1, pin.ty1, pin.tx2, pin.ty2) end
+            if (not pinLevel and dungeonLevel == 0) or pinLevel == dungeonLevel then
+                if not mmSX1 or not isHiddenByDockMM(mmSX1, mmSY1, mmSX2, mmSY2,
+                                                     iconX, iconY, offY,
+                                                     map, clipW, clipH, scaleDraw) then
+                    local pinTex = pin.tex
+                    local pinIsFrame = type(pinTex) == "table"
+                    if not pinIsFrame and pool.Next > 1500 then
+                        break
                     end
-                    -- Per-pin custom stamping (vertex color overrides,
-                    -- glow visibility, objective labels) without
-                    -- bloating the renderer with class-specific code.
-                    if pin.onStamp then pin.onStamp(pin, f) end
+                    local f = pinIsFrame and pinTex or map:GetLayerPinFrame(pool, frameLvl)
+                    local pw, ph = w, h
+                    if rawSize then
+                        if pin.w then pw = pin.w end
+                        if pin.h then ph = pin.h end
+                    elseif not isInst then
+                        -- POI / regular WP pins: any per-pin w/h still
+                        -- gets the renderer's icon-scale applied (the
+                        -- legacy semantics that integration pins rely on).
+                        --
+                        -- Skipped on instance / BG maps: Pin.Acquire runs
+                        -- Mixin.Apply, which copies the class's w/h onto
+                        -- the pin instance — so pin.w is truthy for every
+                        -- pin, not just ones that explicitly opted into a
+                        -- per-instance size. On tight-scale instance maps
+                        -- (Scale ≈ 0.039 → ScaleDraw 100+ → wpScale 10+)
+                        -- this branch would immediately clobber the
+                        -- InstanceScale override above with pin.w * scale,
+                        -- producing icons the size of the entire map.
+                        if pin.w then pw = max(pin.w * scale, wpMin) end
+                        if pin.h then ph = max(pin.h * scale, wpMin) end
+                    end
+                    if clip(map, f, iconX, iconY + offY, pw, ph, 0) then
+                        f.NxTip = pin.tip
+                        -- pin.NXType / pin.NXData override the defaults so
+                        -- pin-based icons can route through the legacy
+                        -- IconOnEnter / IconOnMouseDown dispatcher's category
+                        -- bands (e.g. Quest pins set NXType = 9000+i +
+                        -- NXData = the cur quest, hitting the `t >= 9000`
+                        -- branch that calls Nx.Quest:IconOnEnter).
+                        f.NXType = pin.NXType or 3000
+                        f.NXData = pin.NXData or pin
+                        f.NxPin = pin
+                        if pinIsFrame then
+                            f:SetFrameLevel(frameLevelBase)
+                        else
+                            local fTex = f.texture
+                            if not applyTexture(pinTex, f, fTex, pin.color, c2rgb) then
+                                if clsTex then
+                                    if f._nxTex ~= clsTex then
+                                        fTex:SetTexture(clsTex)
+                                        f._nxTex = clsTex
+                                    end
+                                else
+                                    fTex:SetColorTexture(c2rgb(pin.color))
+                                    f._nxTex = nil
+                                    f._nxColorDirty = true
+                                end
+                            end
+                            if aNear then
+                                local dx = iconX - plyrX
+                                local dy = iconY - plyrY
+                                local isNear = (dx * dx + dy * dy) < 306   -- 80 yd^2 * ratio
+                                local a = isNear and aNear or clsAlpha
+                                if isNear then
+                                    nearCnt = nearCnt + 1
+                                    nearFrms[nearCnt] = f
+                                    fTex:SetVertexColor(1, 1, 1, a)
+                                    f._nxAlpha = a
+                                    f._nxColorDirty = true
+                                elseif a and f._nxAlpha ~= a then
+                                    fTex:SetVertexColor(1, 1, 1, a)
+                                    f._nxAlpha = a
+                                    f._nxColorDirty = true
+                                end
+                            elseif clsAlpha then
+                                if f._nxAlpha ~= clsAlpha then
+                                    fTex:SetVertexColor(1, 1, 1, clsAlpha)
+                                    f._nxAlpha = clsAlpha
+                                    f._nxColorDirty = true
+                                end
+                            end
+                            if pin.tx1 then
+                                fTex:SetTexCoord(pin.tx1, pin.ty1, pin.tx2, pin.ty2)
+                                f._nxCustomTC = true
+                            end
+                        end
+                        -- Per-pin custom stamping (vertex color overrides,
+                        -- glow visibility, objective labels) without
+                        -- bloating the renderer with class-specific code.
+                        if pin.onStamp then
+                            pin.onStamp(pin, f)
+                            f._nxColorDirty = true
+                        end
 
-                    -- MapEngine v14 keeps the docked Blizzard minimap one
-                    -- strata above Carbonite's map artwork so native tracking
-                    -- nodes cannot be covered on hover. Raise only gathering
-                    -- location pins with that surface; pooled frames are
-                    -- restored by GetIconStatic before their next use.
-                    if (isGatherLayer or pin.NxGatherLocation)
-                        and map.RegisterGatherOverlayFrame then
-                        map:RegisterGatherOverlayFrame(f)
+                        -- MapEngine v14 keeps the docked Blizzard minimap one
+                        -- strata above Carbonite's map artwork so native tracking
+                        -- nodes cannot be covered on hover. Raise only gathering
+                        -- location pins with that surface; dedicated gather pools
+                        -- are already synced by MinimapSyncGatherLayer.
+                        if isGatherLayer and pool._hasGather and map.MinimapSyncGatherFrame then
+                            f.NxGatherOverlayActive = true
+                            map:MinimapSyncGatherFrame(f)
+                        elseif (isGatherLayer or pin.NxGatherLocation)
+                            and map.RegisterGatherOverlayFrame then
+                            map:RegisterGatherOverlayFrame(f)
+                        end
                     end
                 end
             end
         end
+    end
+    if nearFrms then
+        for n = nearCnt + 1, (pool._nearCnt or 0) do
+            nearFrms[n] = nil
+        end
+        pool._nearCnt = nearCnt
     end
 end
 
@@ -450,21 +566,30 @@ local function renderZR(map, layer, cls, frameLvl, pool)
     local clsTex = cls.tex
     local clip = clipFn(map, cls.clipKind)
     local dungeonLevel = map.DungeonLevel
+    local relViewID, relCache = buildInstanceRelChecker(map)
 
     for i = 1, #layer.pins do
+        if pool.Next > 1500 then break end
         local pin = layer.pins[i]
         local pinLevel = pin.level
-        if isPinMapRelevant(map, pin)
-            and ((not pinLevel and dungeonLevel == 0)
-                or pinLevel == dungeonLevel) then
+        if ((not pinLevel and dungeonLevel == 0) or pinLevel == dungeonLevel)
+            and (not relCache or isPinRelevantCached(map, pin, relViewID, relCache)) then
             local f = map:GetLayerPinFrame(pool, frameLvl)
             f.NxTip = pin.tip
             f.NxPin = pin
             local x1, y1 = map:GetWorldPos(pin.mapID, pin.x,  pin.y)
             local x2, y2 = map:GetWorldPos(pin.mapID, pin.x2, pin.y2)
             if clip(map, f, x1, y1, x2 - x1, y2 - y1) then
-                if clsTex then f.texture:SetTexture(clsTex)
-                else f.texture:SetColorTexture(c2rgba(pin.color)) end
+                if clsTex then
+                    if f._nxTex ~= clsTex then
+                        f.texture:SetTexture(clsTex)
+                        f._nxTex = clsTex
+                    end
+                else
+                    f.texture:SetColorTexture(c2rgba(pin.color))
+                    f._nxTex = nil
+                    f._nxColorDirty = true
+                end
             end
         end
     end
@@ -524,7 +649,7 @@ function Renderer:Render(map, drawNonGuide)
             else
                 local pool = map:GetLayerPinPool(layer.name)
                 if enabled and #layer.pins > 0 then
-                    local isDynamic = cls.alphaNear or cls.dynamic
+                    local isDynamic = cls.dynamic
                     local layerSig = viewSig .. "|" .. tostring(layer.version) .. "|" .. tostring(frameLvl or 0)
                     local diag = map._diag
                     if isDynamic or pool._sig ~= layerSig then
@@ -539,8 +664,65 @@ function Renderer:Render(map, drawNonGuide)
                             renderZR(map, layer, cls, frameLvl, pool)
                         end
                         pool._sig = isDynamic and nil or layerSig
-                    elseif diag then
-                        diag.layerHit = (diag.layerHit or 0) + 1
+                    else
+                        -- Pulse-only fast path for alphaNear layers (e.g. !Ga):
+                        -- geometry is unchanged, so only update vertex alpha on
+                        -- pins within 80 yd of the player instead of rebuilding
+                        -- the entire pool every frame.
+                        if cls.alphaNear and mode == "WP" then
+                            local aNear = cls.alphaNear * (abs(GetTime() % .7 - .35) / .7 + .5)
+                            local plyrX, plyrY = map.PlyrX or 0, map.PlyrY or 0
+                            local nearKey = format("%.0f|%.0f", plyrX * 0.5, plyrY * 0.5)
+                            local nearFrms = pool._nearFrms
+                            local nearCnt = pool._nearCnt or 0
+                            if pool._nearKey ~= nearKey then
+                                local baseAlpha = cls.alpha or 1
+                                if nearFrms then
+                                    for n = 1, nearCnt do
+                                        local nf = nearFrms[n]
+                                        if nf and nf.texture then
+                                            nf.texture:SetVertexColor(1, 1, 1, baseAlpha)
+                                            nf._nxAlpha = baseAlpha
+                                        end
+                                    end
+                                else
+                                    nearFrms = {}
+                                    pool._nearFrms = nearFrms
+                                end
+                                nearCnt = 0
+                                local activeCnt = (pool.Next or 1) - 1
+                                for n = 1, activeCnt do
+                                    local f = pool[n]
+                                    local pin = f and f.NxPin
+                                    if pin then
+                                        local dx = pin.x - plyrX
+                                        local dy = pin.y - plyrY
+                                        if (dx * dx + dy * dy) < 306 then
+                                            nearCnt = nearCnt + 1
+                                            nearFrms[nearCnt] = f
+                                        end
+                                    end
+                                end
+                                for n = nearCnt + 1, (pool._nearCnt or 0) do
+                                    nearFrms[n] = nil
+                                end
+                                pool._nearCnt = nearCnt
+                                pool._nearKey = nearKey
+                            end
+                            if nearFrms and nearCnt > 0 then
+                                for n = 1, nearCnt do
+                                    local nf = nearFrms[n]
+                                    if nf and nf.texture then
+                                        nf.texture:SetVertexColor(1, 1, 1, aNear)
+                                        nf._nxAlpha = aNear
+                                        nf._nxColorDirty = true
+                                    end
+                                end
+                            end
+                        end
+                        if diag then
+                            diag.layerHit = (diag.layerHit or 0) + 1
+                        end
                     end
                 else
                     if (pool.Next or 1) > 1 or (pool.Used or 0) > 0 then

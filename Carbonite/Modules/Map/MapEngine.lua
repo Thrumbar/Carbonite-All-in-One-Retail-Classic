@@ -3299,8 +3299,9 @@ function Nx.Map:MinimapRestoreGatherFrame(frame)
     end
 
     local level = frame.NxGatherBaseLevel
-    if type(level) == "number" then
+    if type(level) == "number" and frame._nxFrameLevel ~= level then
         frame:SetFrameLevel(level)
+        frame._nxFrameLevel = level
     end
 
     frame.NxGatherRaised = nil
@@ -3342,7 +3343,11 @@ function Nx.Map:MinimapSyncGatherFrame(frame, minimapLevel)
 
     local level = type(minimapLevel) == "number"
         and minimapLevel or mm:GetFrameLevel()
-    frame:SetFrameLevel(level + 1)
+    local targetLevel = level + 1
+    if frame._nxFrameLevel ~= targetLevel then
+        frame:SetFrameLevel(targetLevel)
+        frame._nxFrameLevel = targetLevel
+    end
     frame.NxGatherRaised = true
     return true
 end
@@ -12809,6 +12814,11 @@ function Nx.Map:GetLayerPinPool(layerName)
         if layerName == "!Ga" or layerName == "Gather" then
             pool._hasGather = true
         end
+        if type(layerName) == "string"
+            and (layerName == "!GQ" or layerName == "!GQC"
+                or strfind(layerName, "Quest", 1, true)) then
+            pool._isQuest = true
+        end
     end
     return pool
 end
@@ -12848,24 +12858,26 @@ function Nx.Map:GetLayerPinFrame(pool, levelAdd)
         t:SetSnapToPixelGrid(false)
         t:SetTexelSnappingBias(0)
 
-        local g = f:CreateTexture(nil, "BACKGROUND")
-        f.NxGlow = g
-        g:SetTexture("Interface\\WorldMap\\UI-QuestPoi-IconGlow")
-        g:SetBlendMode("ADD")
-        g:SetSnapToPixelGrid(false)
-        g:SetTexelSnappingBias(0)
-        g:SetSize(40, 40)
-        g:SetPoint("CENTER")
-        g:SetVertexColor(1, 0.9, 0.4, 1)
-        g:Hide()
+        if pool._isQuest then
+            local g = f:CreateTexture(nil, "BACKGROUND")
+            f.NxGlow = g
+            g:SetTexture("Interface\\WorldMap\\UI-QuestPoi-IconGlow")
+            g:SetBlendMode("ADD")
+            g:SetSnapToPixelGrid(false)
+            g:SetTexelSnappingBias(0)
+            g:SetSize(40, 40)
+            g:SetPoint("CENTER")
+            g:SetVertexColor(1, 0.9, 0.4, 1)
+            g:Hide()
 
-        local lbl = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        f.NxLabel = lbl
-        lbl:SetPoint("CENTER", 0, 0)
-        lbl:SetTextColor(1, 1, 1, 1)
-        lbl:SetShadowColor(0, 0, 0, 1)
-        lbl:SetShadowOffset(1, -1)
-        lbl:Hide()
+            local lbl = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            f.NxLabel = lbl
+            lbl:SetPoint("CENTER", 0, 0)
+            lbl:SetTextColor(1, 1, 1, 1)
+            lbl:SetShadowColor(0, 0, 0, 1)
+            lbl:SetShadowOffset(1, -1)
+            lbl:Hide()
+        end
     end
 
     if f.Nx3DHit then
@@ -12873,22 +12885,36 @@ function Nx.Map:GetLayerPinFrame(pool, levelAdd)
         f.Nx3DHit = nil
     end
 
-    self:MinimapRestoreGatherFrame(f)
+    if not pool._hasGather then
+        if f.NxGatherRaised then
+            self:MinimapRestoreGatherFrame(f)
+        end
+        local targetLevel = self.Level + (levelAdd or 0)
+        if f._nxFrameLevel ~= targetLevel then
+            f:SetFrameLevel(targetLevel)
+            f._nxFrameLevel = targetLevel
+        end
+    end
 
-    local add = levelAdd or 0
-    f:SetFrameLevel(self.Level + add)
+    if f._nxColorDirty then
+        f.texture:SetVertexColor(1, 1, 1, 1)
+        f._nxColorDirty = nil
+        f._nxColor = nil
+        f._nxAlpha = nil
+    end
+    if f._nxCustomTC then
+        f.texture:SetTexCoord(0, 1, 0, 1)
+        f._nxCustomTC = nil
+    end
 
-    f.texture:SetVertexColor(1, 1, 1, 1)
-    f.texture:SetTexCoord(0, 1, 0, 1)
-
-    if f.NxGlow then
+    if f.NxGlow and f.NxGlow:IsShown() then
         f.NxGlow:Hide()
     end
-    if f.NxLabel then
+    if f.NxLabel and f.NxLabel:IsShown() then
         f.NxLabel:SetText("")
         f.NxLabel:Hide()
     end
-    if f.NxQuestDisplay then
+    if f.NxQuestDisplay and f.NxQuestDisplay:IsShown() then
         f.NxQuestDisplay:Hide()
     end
 

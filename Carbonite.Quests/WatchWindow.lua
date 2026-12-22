@@ -2076,6 +2076,41 @@ local function WatchList_AddTaskQuestRows(
     return true
 end
 
+local _watchFPTaskSeen = {}
+
+local function WatchList_AppendTaskFP(fpBuf, fpN, questId, numObjectives)
+    if type(questId) ~= "number" or questId <= 0 then
+        return fpN
+    end
+    local title
+    if C_TaskQuest and C_TaskQuest.GetQuestInfoByQuestID then
+        title = C_TaskQuest.GetQuestInfoByQuestID(questId)
+    end
+    if (not title or title == "")
+        and C_QuestLog and C_QuestLog.GetTitleForQuestID then
+        title = C_QuestLog.GetTitleForQuestID(questId)
+    end
+    fpBuf[fpN] = "T"; fpN = fpN + 1
+    fpBuf[fpN] = tostring(questId); fpN = fpN + 1
+    fpBuf[fpN] = title or ""; fpN = fpN + 1
+    if type(numObjectives) ~= "number" then
+        numObjectives = C_QuestLog and C_QuestLog.GetNumQuestObjectives
+            and C_QuestLog.GetNumQuestObjectives(questId) or 0
+    end
+    fpBuf[fpN] = tostring(numObjectives); fpN = fpN + 1
+    for oi = 1, numObjectives do
+        local text, objectiveType = GetQuestObjectiveInfo(questId, oi, false)
+        fpBuf[fpN] = text or ""; fpN = fpN + 1
+        fpBuf[fpN] = objectiveType or ""; fpN = fpN + 1
+        if objectiveType == "progressbar" then
+            local pct = C_TaskQuest and C_TaskQuest.GetQuestProgressBarInfo
+                and C_TaskQuest.GetQuestProgressBarInfo(questId) or 0
+            fpBuf[fpN] = format("%.2f", pct); fpN = fpN + 1
+        end
+    end
+    return fpN
+end
+
 local function WatchList_AddWorldQuestSection(list, worldQuests)
     if #worldQuests == 0 then
         return false
@@ -2232,16 +2267,10 @@ function Nx.Quest.Watch:UpdateList()
             and not Nx.Quest.AltView
             and (hideBfAEmmissaries or #Nx.Quest.emmBfA == 0)
             and (hideLegionEmmissaries or #Nx.Quest.emmLegion == 0)
-            and (not Nx.Quest.TrackedAchievements or #Nx.Quest.TrackedAchievements == 0)
+            and (not Nx.qdb.profile.QuestWatch.AchTrack
+                or not Nx.Quest.TrackedAchievements
+                or next(Nx.Quest.TrackedAchievements) == nil)
             and not (C_Scenario and C_Scenario.IsInScenario and C_Scenario.IsInScenario())
-            and not (C_QuestLog and C_QuestLog.GetNumWorldQuestWatches and C_QuestLog.GetNumWorldQuestWatches() > 0)
-
-        if canSkipRebuild and GetTasksTable then
-            local liveTasks = GetTasksTable()
-            if liveTasks and #liveTasks > 0 then
-                canSkipRebuild = false
-            end
-        end
 
         local achZoneStr = Nx.qdb.profile.QuestWatch.AchZoneShow and Nx.Map:GetZoneAchievement() or ""
         local watchFP
@@ -2331,6 +2360,61 @@ function Nx.Quest.Watch:UpdateList()
             end
 
             if canSkipRebuild then
+                -- Include Retail world quest watches and in-area / log bonus tasks
+                local bonusEnabled = Nx.qdb.profile.QuestWatch.BonusTask
+                fpBuf[fpN] = bonusEnabled and "1" or "0"; fpN = fpN + 1
+                fpBuf[fpN] = Nx.qdb.profile.QuestWatch.BonusBar and "1" or "0"; fpN = fpN + 1
+                fpBuf[fpN] = tostring(Nx.Map and Nx.Map.UpdateMapID or 0); fpN = fpN + 1
+                local taskApiOK = bonusEnabled and C_TaskQuest
+                    and C_TaskQuest.GetQuestsOnMap
+                    and C_TaskQuest.GetQuestInfoByQuestID
+                if taskApiOK then
+                    for k in pairs(_watchFPTaskSeen) do
+                        _watchFPTaskSeen[k] = nil
+                    end
+                    local wqWatchTypesKnown = C_QuestLog and C_QuestLog.GetQuestWatchType ~= nil
+                    if C_QuestLog and C_QuestLog.GetNumWorldQuestWatches
+                        and C_QuestLog.GetQuestIDForWorldQuestWatchIndex then
+                        local wCnt = C_QuestLog.GetNumWorldQuestWatches()
+                        fpBuf[fpN] = tostring(wCnt); fpN = fpN + 1
+                        for wi = 1, wCnt do
+                            local wqId = C_QuestLog.GetQuestIDForWorldQuestWatchIndex(wi)
+                            if wqId and wqId > 0 then
+                                local wType = wqWatchTypesKnown and C_QuestLog.GetQuestWatchType(wqId) or nil
+                                fpBuf[fpN] = tostring(wType or -1); fpN = fpN + 1
+                                if WatchList_IsPersistentWorldQuestWatch(true, wType, wqWatchTypesKnown)
+                                    or WatchList_IsTaskInArea(wqId) then
+                                    _watchFPTaskSeen[wqId] = true
+                                    fpN = WatchList_AppendTaskFP(fpBuf, fpN, wqId, nil)
+                                end
+                            end
+                        end
+                    end
+                    local mapTasks = C_TaskQuest.GetQuestsOnMap(Nx.Map.UpdateMapID)
+                    if mapTasks then
+                        for ti = 1, #mapTasks do
+                            local mt = mapTasks[ti]
+                            local tqId = mt and mt.questID
+                            if tqId and not _watchFPTaskSeen[tqId]
+                                and WatchList_IsTaskInArea(tqId)
+                                and WatchList_ShouldShowTask(Quest, tqId) then
+                                _watchFPTaskSeen[tqId] = true
+                                fpN = WatchList_AppendTaskFP(fpBuf, fpN, tqId, mt.numObjectives)
+                            end
+                        end
+                    end
+                    local logCount = QuestAPI and QuestAPI:GetNumEntries() or 0
+                    if logCount > 0 and GetLiveLogInfo then
+                        for li = 1, logCount do
+                            local info, lqId = GetLiveLogInfo(li)
+                            if info and info.isTask and lqId and not _watchFPTaskSeen[lqId]
+                                and WatchList_ShouldShowTask(Quest, lqId, li) then
+                                _watchFPTaskSeen[lqId] = true
+                                fpN = WatchList_AppendTaskFP(fpBuf, fpN, lqId, nil)
+                            end
+                        end
+                    end
+                end
                 watchFP = table.concat(fpBuf, "\031", 1, fpN - 1)
                 if watchFP == self._lastWatchListFP then
                     return watched

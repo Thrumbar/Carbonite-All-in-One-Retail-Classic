@@ -2294,6 +2294,8 @@ function Nx.Map.Guide:SavePlayerNPCTarget()
     -- capture is optional; it must not break the merchant event chain.
     if not CanUseGuideTooltipText(tag) or not CanUseGuideTooltipText(lvl)
         or not CanUseGuideTooltipText(faction) or not CanUseGuideTooltipText(nameLine) then
+        self.PlayerNPCTarget = nil
+        self.PlayerNPCTargetPos = nil
         return
     end
     tag, faction, nameLine = tag or "", faction or "", nameLine or ""
@@ -2336,8 +2338,12 @@ function Nx.Map.Guide:CaptureNPC (data)
         return
     end
     local name = self.PlayerNPCTarget
+    local pos = self.PlayerNPCTargetPos
+    if not name or name == "" or not pos then
+        return
+    end
     local facI = UnitFactionGroup ("player") == "Horde" and 1 or 0
-    npcs[name] = format ("%s^%d^%s", self.PlayerNPCTargetPos, facI, data)
+    npcs[name] = format ("%s^%d^%s", pos, facI, data)
 end
 function Nx.Map.Guide.OnMerchant_show()
     local self = Nx.Map.Guide
