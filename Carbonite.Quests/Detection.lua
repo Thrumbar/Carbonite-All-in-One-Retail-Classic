@@ -495,10 +495,15 @@ function Nx.Quest:FindCur (qId, qIndex)
 
     if qIndex and qIndex > 0 and qId == 0 then
         local i, cur = self:FindCurByIndex (qIndex)
+        if not cur then
+            return
+        end
         return i, cur, cur.Title    -- Also return string type id
     end
 
-    assert (qId > 0)
+    if not qId or qId <= 0 then
+        return
+    end
 
     for n, v in ipairs (self.CurQ) do
         if v.QId == qId then
@@ -508,7 +513,9 @@ function Nx.Quest:FindCur (qId, qIndex)
 end
 
 function Nx.Quest:FindCurByIndex (qi)
-    assert (qi > 0)
+    if not qi or qi <= 0 then
+        return
+    end
     local curq = self.CurQ
 
     for n, v in ipairs (curq) do

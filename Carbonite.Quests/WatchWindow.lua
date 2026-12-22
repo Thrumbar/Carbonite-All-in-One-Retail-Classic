@@ -1428,6 +1428,7 @@ end
 local QuestWatchDistUp
 
 function Nx.Quest.Watch:SetSortMode (mode)
+    self._lastWatchListFP = nil
     QuestWatchUpdate = Nx:ScheduleTimer(self.OnUpdateTimer,.01,self)
 end
 
@@ -1467,6 +1468,7 @@ end
 -- Presentation-only refresh; the XP cache and tooltip are independent.
 function Nx.Quest.Watch:RefreshXPVisibility()
     if not self.List then return end
+    self._lastWatchListFP = nil
     self.ForceListRefresh = true
     self:Update()
 end
@@ -2166,15 +2168,11 @@ function Nx.Quest.Watch:UpdateList()
 
     local oldw, oldh = list:GetSize()
 
+    local forceRefresh = self.ForceListRefresh
     local clearlist = checkWatchTimer()
-    if self.ForceListRefresh then
+    if forceRefresh then
         clearlist = true
         self.ForceListRefresh = nil
-    end
-
-    if clearlist then
-        list:SetBGColor (Nx.Quest.Cols["BGColorR"], Nx.Quest.Cols["BGColorG"], Nx.Quest.Cols["BGColorB"], Nx.Quest.Cols["BGColorA"])
-        list:Empty()
     end
     local watched = wipe (self.Watched)
     local curq = Quest.CurQ
@@ -2225,6 +2223,126 @@ function Nx.Quest.Watch:UpdateList()
         -- Remember closest quest for com
 
         self.ClosestCur = disti and curq[bit_band(disti, 0xff)]
+
+        -- Skip full list rebuild & layout when watch state is unchanged
+        local canSkipRebuild = clearlist
+            and not forceRefresh
+            and not self.FirstUpdate
+            and not self.Win:IsSizeMin()
+            and not Nx.Quest.AltView
+            and (hideBfAEmmissaries or #Nx.Quest.emmBfA == 0)
+            and (hideLegionEmmissaries or #Nx.Quest.emmLegion == 0)
+            and (not Nx.Quest.TrackedAchievements or #Nx.Quest.TrackedAchievements == 0)
+            and not (C_Scenario and C_Scenario.IsInScenario and C_Scenario.IsInScenario())
+            and not (C_QuestLog and C_QuestLog.GetNumWorldQuestWatches and C_QuestLog.GetNumWorldQuestWatches() > 0)
+
+        if canSkipRebuild and GetTasksTable then
+            local liveTasks = GetTasksTable()
+            if liveTasks and #liveTasks > 0 then
+                canSkipRebuild = false
+            end
+        end
+
+        local achZoneStr = Nx.qdb.profile.QuestWatch.AchZoneShow and Nx.Map:GetZoneAchievement() or ""
+        local watchFP
+        if canSkipRebuild then
+            local fpBuf = self._watchFPBuf
+            if not fpBuf then
+                fpBuf = {}
+                self._watchFPBuf = fpBuf
+            end
+            local nowSec = time()
+            local numEntries = 0
+            if QuestAPI then
+                local _, numQ = QuestAPI:GetNumEntries()
+                numEntries = numQ or 0
+            end
+            local fpN = 1
+            fpBuf[fpN] = tostring(superTrackedQID); fpN = fpN + 1
+            fpBuf[fpN] = fixedSize and "1" or "0"; fpN = fpN + 1
+            fpBuf[fpN] = showDist and "1" or "0"; fpN = fpN + 1
+            fpBuf[fpN] = showXP and "1" or "0"; fpN = fpN + 1
+            fpBuf[fpN] = showPerColor and "1" or "0"; fpN = fpN + 1
+            fpBuf[fpN] = hideDoneObj and "1" or "0"; fpN = fpN + 1
+            fpBuf[fpN] = tostring(oMaxLen or 0); fpN = fpN + 1
+            fpBuf[fpN] = self.Modern and "1" or "0"; fpN = fpN + 1
+            fpBuf[fpN] = tostring(qopts.NXWVisMax or 0); fpN = fpN + 1
+            fpBuf[fpN] = qwProfile.OCntFirst and "1" or "0"; fpN = fpN + 1
+            fpBuf[fpN] = achZoneStr; fpN = fpN + 1
+            fpBuf[fpN] = tostring(numEntries); fpN = fpN + 1
+            fpBuf[fpN] = tostring(oldw or 0); fpN = fpN + 1
+            fpBuf[fpN] = tostring(oldh or 0); fpN = fpN + 1
+            fpBuf[fpN] = tostring(Cols["BGColorR"] or 0); fpN = fpN + 1
+            fpBuf[fpN] = tostring(Cols["BGColorG"] or 0); fpN = fpN + 1
+            fpBuf[fpN] = tostring(Cols["BGColorB"] or 0); fpN = fpN + 1
+            fpBuf[fpN] = tostring(Cols["BGColorA"] or 0); fpN = fpN + 1
+            fpBuf[fpN] = tostring(#watched); fpN = fpN + 1
+
+            local visMax = fixedSize and (qopts.NXWVisMax or 999) or 999
+            for idx = 1, #watched do
+                if idx > visMax then
+                    break
+                end
+                local cur = curq[bit_band(watched[idx], 0xff)]
+                if cur then
+                    if cur.TimeExpire
+                        or (cur.NewTime and nowSec < cur.NewTime + 60)
+                        or (cur.CompleteMerge and cur.IsAutoComplete) then
+                        canSkipRebuild = false
+                        break
+                    end
+                    local qId = cur.QId or 0
+                    local qi = cur.QI or 0
+                    local catalogRecord = Quest:GetCatalogDisplayRecord(cur)
+                    local lbNum = (catalogRecord and catalogRecord.objectiveDataReliable ~= false
+                        and catalogRecord.objectiveCount) or cur.LBCnt or 0
+                    fpBuf[fpN] = tostring(qId); fpN = fpN + 1
+                    fpBuf[fpN] = tostring(qi); fpN = fpN + 1
+                    fpBuf[fpN] = (catalogRecord and catalogRecord.title) or cur.Title or ""; fpN = fpN + 1
+                    fpBuf[fpN] = tostring(cur.CompleteMerge or 0); fpN = fpN + 1
+                    fpBuf[fpN] = cur.IsAutoComplete and "1" or "0"; fpN = fpN + 1
+                    fpBuf[fpN] = tostring(Quest.Tracking[qId] or 0); fpN = fpN + 1
+                    fpBuf[fpN] = Quest:IsTargeted(qId, 0) and "1" or "0"; fpN = fpN + 1
+                    fpBuf[fpN] = cur.ItemLink or ""; fpN = fpN + 1
+                    fpBuf[fpN] = tostring(cur.ItemCharges or 0); fpN = fpN + 1
+                    fpBuf[fpN] = tostring(cur.PartyCnt or 0); fpN = fpN + 1
+                    fpBuf[fpN] = cur.Party or ""; fpN = fpN + 1
+                    if showDist then
+                        local d = (cur.Distance or 0) * 4.575
+                        if d < 1000 then
+                            fpBuf[fpN] = tostring(floor(d))
+                        elseif (cur.Distance or 0) < 99999 then
+                            fpBuf[fpN] = tostring(floor(d / 100))
+                        else
+                            fpBuf[fpN] = "far"
+                        end
+                        fpN = fpN + 1
+                    end
+                    for ln = 1, lbNum do
+                        local cachedText, _, cachedDone = Quest:GetCatalogDisplayObjective(catalogRecord, ln)
+                        fpBuf[fpN] = cachedText or cur[ln] or ""; fpN = fpN + 1
+                        local doneVal = cachedText and cachedDone or cur[ln + 300]
+                        fpBuf[fpN] = doneVal and "1" or "0"; fpN = fpN + 1
+                        local od = cur["OD" .. ln]
+                        fpBuf[fpN] = (od and od < 0.5) and "1" or "0"; fpN = fpN + 1
+                        fpBuf[fpN] = Quest:IsTargeted(qId, ln) and "1" or "0"; fpN = fpN + 1
+                    end
+                end
+            end
+
+            if canSkipRebuild then
+                watchFP = table.concat(fpBuf, "\031", 1, fpN - 1)
+                if watchFP == self._lastWatchListFP then
+                    return watched
+                end
+            end
+        end
+
+        if clearlist then
+            list:SetBGColor (Cols["BGColorR"], Cols["BGColorG"], Cols["BGColorB"], Cols["BGColorA"])
+            list:Empty()
+            self._lastWatchListFP = watchFP
+        end
 
         --
 
@@ -2300,7 +2418,8 @@ function Nx.Quest.Watch:UpdateList()
             else
                 if clearlist then
                 if Nx.qdb.profile.QuestWatch.ChalTrack then
-                  local cTimer = {} --{GetWorldElapsedTimers()}
+                  local cTimer = nil --{GetWorldElapsedTimers()}
+                  if cTimer then
                     for a,id in ipairs(cTimer) do
                       local ProvingGroundsType, _, _, _ = C_Scenario.GetProvingGroundsInfo()
                       if ProvingGroundsType ~= 0 then
@@ -2335,6 +2454,7 @@ function Nx.Quest.Watch:UpdateList()
                         list:ItemSet(2,s)
                       end
                     end
+                  end
                 end
                 if qwProfile.ScenTrack then
                     WatchList_AddScenario(list)
@@ -2684,7 +2804,14 @@ function Nx.Quest.Watch:UpdateList()
                             local seen = qId > 0 and self.ItemSeen and self.ItemSeen[qId]
                             if cur.ItemLink and qId > 0 then
                                 self.ItemSeen = self.ItemSeen or {}
-                                self.ItemSeen[qId] = { Img = itemImg, Charges = itemCharges, T = GetTime() }
+                                local seenEntry = self.ItemSeen[qId]
+                                if not seenEntry then
+                                    seenEntry = {}
+                                    self.ItemSeen[qId] = seenEntry
+                                end
+                                seenEntry.Img = itemImg
+                                seenEntry.Charges = itemCharges
+                                seenEntry.T = GetTime()
                             elseif seen and not isComplete and GetTime() - seen.T < ITEM_GRACE then
                                 itemImg, itemCharges = seen.Img, seen.Charges
                             else
@@ -2899,11 +3026,15 @@ function Nx.Quest.Watch:UpdateList()
             end
             end
         end
+    elseif clearlist then
+        list:SetBGColor (Cols["BGColorR"], Cols["BGColorG"], Cols["BGColorB"], Cols["BGColorA"])
+        list:Empty()
+        self._lastWatchListFP = nil
     end
-    if not fixedSize then
-        list:FullUpdate()
-    else
-        if clearlist then
+    if clearlist or Nx.Quest.AltView then
+        if not fixedSize then
+            list:FullUpdate()
+        else
             list:Update()
         end
     end
@@ -3236,6 +3367,9 @@ function Nx.Quest.Watch:OnListEvent (eventName, val1, val2, click, but)
                                 return
                             end
 
+                            if (not qId or qId <= 0) and (not qIndex or qIndex <= 0) then
+                                return
+                            end
                             local i, cur = Quest:FindCur (qId, qIndex)
                             local isComplete = cur and cur.CompleteMerge
                             local isAC = cur and cur.IsAutoComplete

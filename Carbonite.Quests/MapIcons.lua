@@ -962,10 +962,15 @@ local taskInfoCache = {
     lastGood = 0,
 }
 
+local TASK_CACHE_REFRESH_INTERVAL = 1.0
+local taskInfoMetaCache = {}
+
 local function ClearTaskInfoCache()
     taskInfoCache.mapID = nil
     taskInfoCache.data = nil
     taskInfoCache.lastGood = 0
+    taskInfoCache.lastFetch = 0
+    wipe(taskInfoMetaCache)
 end
 
 function Nx.Quest:ClearTaskInfoCache()
@@ -980,15 +985,25 @@ local function RefreshTaskInfoCache(mapID, forceMapBoundary)
         return nil
     end
 
+    local now = GetTime()
     if taskInfoCache.mapID ~= mapID then
         taskInfoCache.mapID = mapID
         taskInfoCache.data = nil
         taskInfoCache.lastGood = 0
+        taskInfoCache.lastFetch = 0
+        wipe(taskInfoMetaCache)
         forceMapBoundary = true
+    elseif not forceMapBoundary
+        and taskInfoCache.lastFetch
+        and taskInfoCache.lastFetch > 0
+        and (now - taskInfoCache.lastFetch) < TASK_CACHE_REFRESH_INTERVAL then
+        return taskInfoCache.data
     end
 
+    taskInfoCache.lastFetch = now
+    wipe(taskInfoMetaCache)
+
     local fresh = C_TaskQuest.GetQuestsOnMap(mapID)
-    local now = GetTime()
     if fresh and #fresh > 0 then
         taskInfoCache.data = fresh
         taskInfoCache.lastGood = now
@@ -999,6 +1014,82 @@ local function RefreshTaskInfoCache(mapID, forceMapBoundary)
     end
 
     return taskInfoCache.data
+end
+
+local function WQTGetOverlay(memberName)
+    local overlays = WorldMapFrame and WorldMapFrame.overlayFrames
+    if not overlays then
+        return nil
+    end
+    for j = 1, #overlays do
+        local overlay = overlays[j]
+        if overlay and overlay[memberName] then
+            return overlay
+        end
+    end
+    return nil
+end
+
+local function WQIcon_OnClick(self, button)
+    local map = self._wqMap
+    if map then
+        map:ToggleGotoQuest(self.questID, self._wqWorldX, self._wqWorldY,
+            C_TaskQuest.GetQuestInfoByQuestID(self.questID),
+            self.mapID)
+    end
+    if not InCombatLockdown() and self.worldQuest then
+        if not ChatEdit_TryInsertQuestLinkForQuestID(self.questID) then
+            local questID = self.questID
+            local mapID = self.mapID
+            local shift = IsShiftKeyDown()
+            local watchType = C_QuestLog.GetQuestWatchType(questID)
+            local isSuperTracked = C_SuperTrack.GetSuperTrackedQuestID() == questID
+
+            if ZygorGuidesViewer and ZygorGuidesViewer.WorldQuests then
+                ZygorGuidesViewer.WorldQuests:SuggestWorldQuestGuideFromMap(nil, questID, "force", mapID)
+            end
+
+            C_Timer.After(0, function()
+                Nx.SuperTrackSafe(function()
+                    if shift then
+                        if watchType == Enum.QuestWatchType.Manual or (watchType == Enum.QuestWatchType.Automatic and isSuperTracked) then
+                            PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_OFF)
+                            Nx.RemoveWorldQuestWatchSafe(questID)
+                        else
+                            PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+                            Nx.AddWorldQuestWatchSafe(questID, Enum.QuestWatchType.Manual)
+                        end
+                    else
+                        if isSuperTracked then
+                            PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_OFF)
+                            Nx.SetSuperTrackedQuestIDSafe(0)
+                        else
+                            PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+                            if watchType ~= Enum.QuestWatchType.Manual then
+                                Nx.AddWorldQuestWatchSafe(questID, Enum.QuestWatchType.Automatic)
+                            end
+                            Nx.SetSuperTrackedQuestIDSafe(questID)
+                        end
+                    end
+                end)
+            end)
+        end
+    end
+end
+
+local function DailyTaskIcon_OnMouseDown(self, button)
+    local map = self._taskMap
+    if map then
+        map:SetTargetAtStr(string.format("%s, %s", self._taskX, self._taskY))
+    end
+    if not InCombatLockdown() then
+        if not ChatEdit_TryInsertQuestLinkForQuestID(self.questID) then
+            PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+            if ZygorGuidesViewer and ZygorGuidesViewer.WorldQuests then
+                ZygorGuidesViewer.WorldQuests:SuggestWorldQuestGuideFromMap(nil, self.questID, "force", self.mapID)
+            end
+        end
+    end
 end
 
 local taskInfoCacheTimer = nil
@@ -1813,245 +1904,205 @@ function Nx.Quest:UpdateIcons (map)
         and viewMapID ~= 9000 and not instanceIconContext then
         local taskInfo = RefreshTaskInfoCache(viewMapID, Nx.Map.mapChange)
         if taskInfo and Nx.db.char.Map.ShowWorldQuest then
+            local superTrackedQID = (C_SuperTrack and C_SuperTrack.GetSuperTrackedQuestID and C_SuperTrack.GetSuperTrackedQuestID()) or 0
+            local overlayFrame = WQTGetOverlay("IsWorldQuestCriteriaForSelectedBounty")
+            local qClsEnum = _G.Enum and _G.Enum.QuestClassification
+            local getQuestCls = _G.C_QuestInfoSystem and _G.C_QuestInfoSystem.GetQuestClassification
+
             for i = 1, #taskInfo do
                 local info = taskInfo[i]
-                local taskMapID = GetVisibleTaskMapID(info, viewMapID, activeQID)
-                if taskMapID then
-                local questID = info.questID
-                local title, faction
-                if C_TaskQuest.GetQuestInfoByQuestID then
-                    title, faction = C_TaskQuest.GetQuestInfoByQuestID(questID)
-                    if type(title) == "table" then
-                        local questInfo = title
-                        title = questInfo.title or questInfo.questName
-                        faction = questInfo.factionID or questInfo.factionId or questInfo.faction
-                    end
-                end
-                title = GetCatalogQuestTitle(questID, title)
-
-                -- Fetch the quest tag information using the new API function
-                local questTagInfo = GetQuestTagInfoCompat(questID)
-
-                -- C_TaskQuest.GetQuestsOnMap returns world quests AND
-                -- bonus objectives / threats. Bonus + threat are now
-                -- drawn by MapEngine's dedicated _type=9 slot under the
-                -- "Show Bonus Objectives" toggle with the Blizzard
-                -- Bonus-Objective-Star atlas, so skip them in BOTH
-                -- branches of this loop -- the questTagInfo branch
-                -- (WQ-style icon) AND the fallback else-branch (which
-                -- otherwise stamps a "Bonus Task" ObjectIconsAtlas
-                -- pin). Real world quests still pass through.
-                local skipBonusOrThreat = false
-                if _G.C_QuestInfoSystem and _G.C_QuestInfoSystem.GetQuestClassification
-                    and _G.Enum and _G.Enum.QuestClassification then
-                    local cls = _G.C_QuestInfoSystem.GetQuestClassification(questID)
-                    skipBonusOrThreat = cls == _G.Enum.QuestClassification.BonusObjective
-                                     or cls == _G.Enum.QuestClassification.Threat
-                end
-
-                if not skipBonusOrThreat then
-                if questTagInfo then
-                    local isCriteria = false
-                    local isElite = questTagInfo.isElite
-                    local isDaily = questTagInfo.isDaily
-                    local isRepeatable = questTagInfo.isRepeatable
-                    local tagName = questTagInfo.tagName
-
-                    local timeLeft = C_TaskQuest.GetQuestTimeLeftMinutes(questID)
-                    -- Check if quest is Important, Campaign, or Legendary (these have no time limit)
-                    local isImportantQuest = false
-                    if C_QuestInfoSystem and C_QuestInfoSystem.GetQuestClassification then
-                        local classification = C_QuestInfoSystem.GetQuestClassification(questID)
-                        if classification then
-                            isImportantQuest = (classification == Enum.QuestClassification.Important) or
-                                               (classification == Enum.QuestClassification.Campaign) or
-                                               (classification == Enum.QuestClassification.Legendary)
-                        end
-                    end
-                    local isWorldQuest = not info.isMeta
-                    if _G.QuestUtils_IsQuestWorldQuest then
-                        isWorldQuest =
-                            _G.QuestUtils_IsQuestWorldQuest(questID) == true
-                    end
-                    -- Important/campaign quests already use Carbonite's quest
-                    -- offer and active-quest providers. Only actual world
-                    -- quests or Blizzard map-indicator tasks belong in this
-                    -- World Quest icon pool.
-                    local isOwnedMapIndicator =
-                        info.isMapIndicatorQuest == true
-                        and taskMapID == viewMapID
-                    local canShowAsWorldQuest = isWorldQuest
-                        or isOwnedMapIndicator
-                    if canShowAsWorldQuest
-                        and (QuestUtils_ShouldDisplayExpirationWarning(questID)
-                            or (timeLeft and timeLeft > 0) or isImportantQuest) then
-                        local x, y = info.x * 100, info.y * 100
-                        -- Task coordinates are normalized to the map passed
-                        -- to GetQuestsOnMap, even for a valid child-map quest.
-                        local worldX, worldY = map:GetWorldPos(viewMapID, x, y)
-                        local f = map:GetIconWQ(120)
-                        f.questID = info.questID
-                        f.mapID = taskMapID
-
-                        -- Use hideOutside=true to completely hide icon when outside visible area
-                        if not map:ClipFrameByMapType(
-                            f, worldX, worldY, 24, 24, 0, true
-                        ) then
-                            -- Icon is outside visible area, skip processing
-                            f:Hide()
-                        else
-
-                        local selected = info.questID == C_SuperTrack.GetSuperTrackedQuestID()
-
-                        local function WQTGetOverlay(memberName)
-                            for j = 1, #WorldMapFrame.overlayFrames do
-                                local overlay = WorldMapFrame.overlayFrames[j]
-                                if overlay[memberName] then
-                                    return overlay
+                local questID = info and info.questID
+                if questID then
+                    local meta = taskInfoMetaCache[questID]
+                    if not meta or meta.activeQID ~= activeQID then
+                        local taskMapID = GetVisibleTaskMapID(info, viewMapID, activeQID)
+                        meta = meta or {}
+                        meta.activeQID = activeQID
+                        meta.taskMapID = taskMapID or false
+                        if taskMapID then
+                            local title, faction
+                            if C_TaskQuest.GetQuestInfoByQuestID then
+                                title, faction = C_TaskQuest.GetQuestInfoByQuestID(questID)
+                                if type(title) == "table" then
+                                    local questInfo = title
+                                    title = questInfo.title or questInfo.questName
+                                    faction = questInfo.factionID or questInfo.factionId or questInfo.faction
                                 end
                             end
-                        end
-                        local overlayFrame = WQTGetOverlay("IsWorldQuestCriteriaForSelectedBounty")
-                        if overlayFrame then
-                            isCriteria = overlayFrame:IsWorldQuestCriteriaForSelectedBounty(info.questID)
-                        end
+                            title = GetCatalogQuestTitle(questID, title)
+                            local questTagInfo = GetQuestTagInfoCompat(questID)
+                            local cls = (getQuestCls and qClsEnum) and getQuestCls(questID) or nil
+                            local skipBonusOrThreat = cls ~= nil and (cls == qClsEnum.BonusObjective or cls == qClsEnum.Threat)
 
-                        f.worldQuest = true
-                        f.questID = info.questID
-                        f.numObjectives = info.numObjectives
-                        f.Texture:SetDrawLayer("OVERLAY")
-                        f:SetScript("OnClick", function(self, button)
-                            -- Toggle the Goto waypoint instead of
-                            -- unconditionally re-setting it; second
-                            -- click on the same WQ clears it (parity
-                            -- with the bonus-objective pin behaviour).
-                            map:ToggleGotoQuest(self.questID, worldX, worldY,
-                                C_TaskQuest.GetQuestInfoByQuestID(self.questID),
-                                self.mapID)
-                            if not InCombatLockdown() and self.worldQuest then
-                                if not ChatEdit_TryInsertQuestLinkForQuestID(self.questID) then
-                                    -- Capture click-time inputs and defer the
-                                    -- mutations to the next tick. The actual
-                                    -- C APIs are then invoked through the
-                                    -- secure-call helpers; a timer by itself
-                                    -- still runs as Carbonite and does not
-                                    -- remove execution taint.
-                                    -- Calling C_SuperTrack.* / QuestUtil from
-                                    -- this Carbonite click stack propagates taint
-                                    -- through Blizzard's CallbackRegistry
-                                    -- super-track chain, which ends at
-                                    -- QuestDataProvider:RefreshAllData
-                                    -- → AcquirePin → SetPassThroughButtons
-                                    -- — a protected call that throws
-                                    -- ADDON_ACTION_BLOCKED blaming
-                                    -- Carbonite (typically surfaces on WQ
-                                    -- completion when Blizzard auto-clears it).
-                                    local questID = self.questID
-                                    local mapID = self.mapID
-                                    local shift = IsShiftKeyDown()
-                                    local watchType = C_QuestLog.GetQuestWatchType(questID)
-                                    local isSuperTracked = C_SuperTrack.GetSuperTrackedQuestID() == questID
+                            meta.title = title
+                            meta.questTagInfo = questTagInfo
+                            meta.classification = cls
+                            meta.skipBonusOrThreat = skipBonusOrThreat
+                            meta.x = info.x * 100
+                            meta.y = info.y * 100
+                            meta.worldX, meta.worldY = map:GetWorldPos(viewMapID, meta.x, meta.y)
 
-                                    if ZygorGuidesViewer and ZygorGuidesViewer.WorldQuests then
-                                        ZygorGuidesViewer.WorldQuests:SuggestWorldQuestGuideFromMap(nil, questID, "force", mapID)
+                            if not skipBonusOrThreat and questTagInfo then
+                                local timeLeft = C_TaskQuest.GetQuestTimeLeftMinutes(questID)
+                                local isImportantQuest = cls ~= nil and (
+                                    cls == qClsEnum.Important
+                                    or cls == qClsEnum.Campaign
+                                    or cls == qClsEnum.Legendary
+                                )
+                                local isWorldQuest = not info.isMeta
+                                if _G.QuestUtils_IsQuestWorldQuest then
+                                    isWorldQuest = _G.QuestUtils_IsQuestWorldQuest(questID) == true
+                                end
+                                local isOwnedMapIndicator = info.isMapIndicatorQuest == true and taskMapID == viewMapID
+                                local expWarn = QuestUtils_ShouldDisplayExpirationWarning(questID) and true or false
+                                meta.isImportantQuest = isImportantQuest
+                                meta.expWarn = expWarn
+                                meta.canShowWQ = (isWorldQuest or isOwnedMapIndicator)
+                                    and (expWarn or (timeLeft and timeLeft > 0) or isImportantQuest)
+                                meta.isCriteria = (overlayFrame and overlayFrame:IsWorldQuestCriteriaForSelectedBounty(questID)) and true or false
+                                meta.tagName = questTagInfo.tagName
+                            elseif not skipBonusOrThreat and not worldquestdb[questID] and title then
+                                local objTxt = ""
+                                for objectiveIndex = 1, info.numObjectives or 0 do
+                                    local objectiveText, _, finished = GetQuestObjectiveInfo(questID, objectiveIndex, false)
+                                    if objectiveText and #objectiveText > 0 then
+                                        local color = finished and HIGHLIGHT_FONT_COLOR or GRAY_FONT_COLOR
+                                        objTxt = objTxt .. "\n- " .. string.format("|cff%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255) .. objectiveText
                                     end
-
-                                    C_Timer.After(0, function()
-                                        -- Combat may begin within the tick;
-                                        -- SuperTrackSafe re-defers to
-                                        -- PLAYER_REGEN_ENABLED then, since
-                                        -- the tainted SUPER_TRACKING_CHANGED
-                                        -- chain trips the combat-protected
-                                        -- SetPassThroughButtons.
-                                        Nx.SuperTrackSafe(function()
-                                        if shift then
-                                            if watchType == Enum.QuestWatchType.Manual or (watchType == Enum.QuestWatchType.Automatic and isSuperTracked) then
-                                                PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_OFF)
-                                                Nx.RemoveWorldQuestWatchSafe(questID)
-                                            else
-                                                PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
-                                                Nx.AddWorldQuestWatchSafe(questID, Enum.QuestWatchType.Manual)
-                                            end
-                                        else
-                                            if isSuperTracked then
-                                                PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_OFF)
-                                                Nx.SetSuperTrackedQuestIDSafe(0)
-                                            else
-                                                PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
-                                                if watchType ~= Enum.QuestWatchType.Manual then
-                                                    Nx.AddWorldQuestWatchSafe(questID, Enum.QuestWatchType.Automatic)
-                                                end
-                                                Nx.SetSuperTrackedQuestIDSafe(questID)
-                                            end
-                                        end
-                                        end)
-                                    end)
                                 end
-                            end
-                        end)
-
-                        if isImportantQuest then
-                            -- Use QuestUtil.GetQuestIconOffer for important/campaign/legendary quests
-                            local classification = C_QuestInfoSystem.GetQuestClassification(questID)
-                            local isLegendary = classification == Enum.QuestClassification.Legendary
-                            local isCampaign = classification == Enum.QuestClassification.Campaign
-                            local isImportant = classification == Enum.QuestClassification.Important
-                            local isMeta = classification == Enum.QuestClassification.Meta
-                            local isCalling = classification == Enum.QuestClassification.Calling
-                            local frequency = questTagInfo and questTagInfo.frequency or 0
-                            local isRepeatable = questTagInfo and questTagInfo.isRepeatable or false
-                            
-                            if QuestUtil.GetQuestIconOffer then
-                                local atlasName, useAtlas = QuestUtil.GetQuestIconOffer(isLegendary, frequency, isRepeatable, isCampaign, isCalling, isImportant, isMeta)
-                                if useAtlas then
-                                    f.Texture:SetAtlas(atlasName)
+                                meta.objTxt = objTxt
+                                if info.isCombatAllyQuest or info.isDaily then
+                                    meta.tipText = L["|cffffd100Daily Task:\n"] .. title:gsub("Daily Objective: ", "") .. objTxt .. "\n" .. GREEN_FONT_COLOR:GenerateHexColorMarkup() .. GRANTS_FOLLOWER_XP
                                 else
-                                    f.Texture:SetTexture(atlasName)
+                                    meta.tipText = L["|cffffd100Bonus Task:\n"] .. title:gsub("Bonus Objective: ", "") .. objTxt
                                 end
-                                f.Texture:Show()
-                                f:Show()
-                            else
-                                f:Hide()
                             end
-                        elseif tagName then
-                            QuestUtil.SetupWorldQuestButton(f, questTagInfo, tagName, selected, isCriteria, false, true)
-                        else
-                            f:Hide()
                         end
-
-                        f.texture:Hide()
-                        end -- Close the hideOutside else block
+                        taskInfoMetaCache[questID] = meta
                     end
-                else
-                    if not worldquestdb[questID] and title then
-                        taskIconIndex = taskIconIndex + 1
-                        local x, y = info.x * 100, info.y * 100
-                        local worldX, worldY = map:GetWorldPos(viewMapID, x, y)
-                        local f = map:GetIcon(3)
-                        f.mapID = taskMapID
 
-                        local objTxt = ""
-                        for objectiveIndex = 1, taskInfo[i].numObjectives do
-                            local objectiveText, objectiveType, finished = GetQuestObjectiveInfo(questID, objectiveIndex, false)
-                            if objectiveText and #objectiveText > 0 then
-                                local color = finished and HIGHLIGHT_FONT_COLOR or GRAY_FONT_COLOR
-                                color = string.format("|cff%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                                objTxt = objTxt .. "\n- " .. color .. objectiveText
-                            end
-                        end
+                    local taskMapID = meta.taskMapID
+                    if taskMapID and not meta.skipBonusOrThreat then
+                        local questTagInfo = meta.questTagInfo
+                        if questTagInfo then
+                            if meta.canShowWQ then
+                                local worldX, worldY = meta.worldX, meta.worldY
+                                local f = map:GetIconWQ(120)
+                                f.questID = questID
+                                f.mapID = taskMapID
 
-                        if taskInfo[i].isCombatAllyQuest or taskInfo[i].isDaily then
-                            if not taskInfo[i].inProgress then
-                                f.questID = taskInfo[i].questID
-                                f.NxTip = L["|cffffd100Daily Task:\n"] .. title:gsub("Daily Objective: ", "") .. objTxt .. "\n" .. GREEN_FONT_COLOR:GenerateHexColorMarkup() .. GRANTS_FOLLOWER_XP
-                                if not map:ClipFrameByMapType(
-                                    f, worldX, worldY, 22, 22, 0, true
-                                ) then
+                                if not map:ClipFrameByMapType(f, worldX, worldY, 24, 24, 0, true) then
                                     f:Hide()
                                 else
+                                    local selected = questID == superTrackedQID
+                                    local isCriteria = meta.isCriteria
+                                    local isImportantQuest = meta.isImportantQuest
+                                    local tagName = meta.tagName
+
+                                    f.worldQuest = true
+                                    f.numObjectives = info.numObjectives
+                                    f._wqMap = map
+                                    f._wqWorldX = worldX
+                                    f._wqWorldY = worldY
+                                    if not f._wqClickWired then
+                                        f:SetScript("OnClick", WQIcon_OnClick)
+                                        f._wqClickWired = true
+                                    end
+
+                                    if not f._wqVisApplied
+                                        or f._wqVisQuestID ~= questID
+                                        or f._wqVisSelected ~= selected
+                                        or f._wqVisCriteria ~= isCriteria
+                                        or f._wqVisTag ~= tagName
+                                        or f._wqVisImportant ~= isImportantQuest
+                                        or f._wqVisExpWarn ~= meta.expWarn then
+                                        f.Texture:SetDrawLayer("OVERLAY")
+                                        if isImportantQuest then
+                                            local cls = meta.classification
+                                            local isLegendary = qClsEnum and cls == qClsEnum.Legendary
+                                            local isCampaign = qClsEnum and cls == qClsEnum.Campaign
+                                            local isImportant = qClsEnum and cls == qClsEnum.Important
+                                            local isMeta = qClsEnum and cls == qClsEnum.Meta
+                                            local isCalling = qClsEnum and cls == qClsEnum.Calling
+                                            local frequency = questTagInfo.frequency or 0
+                                            local isRepeatable = questTagInfo.isRepeatable or false
+
+                                            if QuestUtil.GetQuestIconOffer then
+                                                local atlasName, useAtlas = QuestUtil.GetQuestIconOffer(isLegendary, frequency, isRepeatable, isCampaign, isCalling, isImportant, isMeta)
+                                                if useAtlas then
+                                                    f.Texture:SetAtlas(atlasName)
+                                                else
+                                                    f.Texture:SetTexture(atlasName)
+                                                end
+                                                f.Texture:Show()
+                                                f:Show()
+                                            else
+                                                f:Hide()
+                                            end
+                                        elseif tagName then
+                                            QuestUtil.SetupWorldQuestButton(f, questTagInfo, tagName, selected, isCriteria, false, true)
+                                        else
+                                            f:Hide()
+                                        end
+                                        f._wqVisApplied = true
+                                        f._wqVisQuestID = questID
+                                        f._wqVisSelected = selected
+                                        f._wqVisCriteria = isCriteria
+                                        f._wqVisTag = tagName
+                                        f._wqVisImportant = isImportantQuest
+                                        f._wqVisExpWarn = meta.expWarn
+                                    elseif not isImportantQuest and not tagName then
+                                        f:Hide()
+                                    end
+
+                                    if f.texture:IsShown() then
+                                        f.texture:Hide()
+                                    end
+                                end
+                            end
+                        elseif not worldquestdb[questID] and meta.title then
+                            taskIconIndex = taskIconIndex + 1
+                            local worldX, worldY = meta.worldX, meta.worldY
+                            local f = map:GetIcon(3)
+                            f.mapID = taskMapID
+
+                            if info.isCombatAllyQuest or info.isDaily then
+                                if not info.inProgress then
+                                    f.questID = questID
+                                    f.NxTip = meta.tipText
+                                    if not map:ClipFrameByMapType(f, worldX, worldY, 22, 22, 0, true) then
+                                        f:Hide()
+                                    else
+                                        local left, right, top, bottom
+                                        if GetObjectIconTextureCoords then
+                                            left, right, top, bottom = GetObjectIconTextureCoords(4713)
+                                        end
+
+                                        if left and right and top and bottom then
+                                            f.texture:SetTexture("Interface\\Minimap\\ObjectIconsAtlas")
+                                            f.texture:SetTexCoord(left, right, top, bottom)
+                                            f.texture:Show()
+                                        elseif f.texture.SetAtlas then
+                                            f.texture:SetAtlas("Bonus-Objective-Star")
+                                            f.texture:Show()
+                                        else
+                                            f:Hide()
+                                        end
+
+                                        f._taskMap = map
+                                        f._taskX = meta.x
+                                        f._taskY = meta.y
+                                        if f:GetScript("OnMouseDown") ~= DailyTaskIcon_OnMouseDown then
+                                            f:SetScript("OnMouseDown", DailyTaskIcon_OnMouseDown)
+                                        end
+                                    end
+                                end
+                            else
+                                f.NxTip = meta.tipText
+                                if map:ClipFrameByMapType(f, worldX, worldY, 22, 22, 0, true) then
                                     local left, right, top, bottom
                                     if GetObjectIconTextureCoords then
-                                        left, right, top, bottom = GetObjectIconTextureCoords(4713)
+                                        left, right, top, bottom = GetObjectIconTextureCoords(4734)
                                     end
 
                                     if left and right and top and bottom then
@@ -2064,48 +2115,13 @@ function Nx.Quest:UpdateIcons (map)
                                     else
                                         f:Hide()
                                     end
-
-                                    f:SetScript("OnMouseDown", function(self, button)
-                                        map:SetTargetAtStr(string.format("%s, %s", x, y))
-                                        if not InCombatLockdown() then
-                                            if not ChatEdit_TryInsertQuestLinkForQuestID(self.questID) then
-                                                PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
-                                                if ZygorGuidesViewer and ZygorGuidesViewer.WorldQuests then
-                                                    ZygorGuidesViewer.WorldQuests:SuggestWorldQuestGuideFromMap(nil, self.questID, "force", self.mapID)
-                                                end
-                                            end
-                                        end
-                                    end)
-                                end -- Close hideOutside else block
-                            end
-                        else
-                            f.NxTip = L["|cffffd100Bonus Task:\n"] .. title:gsub("Bonus Objective: ", "") .. objTxt
-                            if map:ClipFrameByMapType(
-                                f, worldX, worldY, 22, 22, 0, true
-                            ) then
-                                local left, right, top, bottom
-                                if GetObjectIconTextureCoords then
-                                    left, right, top, bottom = GetObjectIconTextureCoords(4734)
-                                end
-
-                                if left and right and top and bottom then
-                                    f.texture:SetTexture("Interface\\Minimap\\ObjectIconsAtlas")
-                                    f.texture:SetTexCoord(left, right, top, bottom)
-                                    f.texture:Show()
-                                elseif f.texture.SetAtlas then
-                                    f.texture:SetAtlas("Bonus-Objective-Star")
-                                    f.texture:Show()
                                 else
                                     f:Hide()
                                 end
-                            else
-                                f:Hide()
                             end
                         end
                     end
                 end
-                end -- if not skipBonusOrThreat
-                end -- if task belongs to the displayed map
             end
         end
     end
