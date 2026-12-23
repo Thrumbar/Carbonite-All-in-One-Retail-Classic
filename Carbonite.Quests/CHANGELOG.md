@@ -1,5 +1,11 @@
 # Carbonite Quests Project Changelog
 
+## 2026-12-23 — Creature quest tooltips
+
+- Fixed an incorrect objective on ordinary Thistle Bears while tracking Cleansing of the Infected (2138). Rabid Thistle Bears still show the current kill count.
+- Use the NPC's quest links first. When no active link matches, require a complete objective target before adding a quest to a creature tooltip. Keep description searches for items and objects.
+- Added an offline Lua regression test for the bundled NPC lists and tooltip display.
+
 ## 2026-12-07 — Classic Era bank transfer refresh (R2)
 
 - Invalidate the quest catalog and schedule a normal quest-log refresh when a resolved collection item changes in bags or bank.

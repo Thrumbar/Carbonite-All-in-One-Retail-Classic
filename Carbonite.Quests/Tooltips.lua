@@ -25,6 +25,7 @@ local format     = format   or string.format
 local gsub       = gsub     or string.gsub
 local GetTime    = GetTime
 local UnitGUID   = UnitGUID
+local UnitName   = UnitName
 
 -- Promoted from NxQuest.lua.
 local GetCachedDifficultyColorStr = Nx.Quest.GetCachedDifficultyColorStr
@@ -474,7 +475,7 @@ function    Nx.Quest.TooltipHook()
     Nx.Quest:TooltipProcess()
 end
 
-function    Nx.Quest:TooltipProcess (stripColor, sourceTooltip)
+function    Nx.Quest:TooltipProcess (forceMouseover, sourceTooltip)
 
     if InCombatLockdown() then
         return
@@ -510,7 +511,7 @@ function    Nx.Quest:TooltipProcess (stripColor, sourceTooltip)
 
     Nx.TooltipLastDiffText = tipStr
     local outputTip = usePrivateTip and PrepareQuestTooltipFrame(sourceTip) or sourceTip
-    local show = Nx.Quest:TooltipProcess2(stripColor, tipStr, outputTip, sourceTip)
+    local show = Nx.Quest:TooltipProcess2(forceMouseover, tipStr, outputTip, sourceTip)
 
     if usePrivateTip then
         if show then
@@ -525,44 +526,69 @@ function    Nx.Quest:TooltipProcess (stripColor, sourceTooltip)
     Nx.TooltipLastDiffNumLines = GetSafeTooltipLineCount (sourceTip)
 end
 
-function Nx.Quest:AddUnitQuestLines (tip, source, questStr)
-    if not source.GetUnit then
-        return false
+local function AddQuestHeading (tip, questStr, cur)
+    local color = GetCachedDifficultyColorStr(cur.Level)
+    tip:AddLine (format ("%s %s%d %s", questStr, color, cur.Level, cur.Title))
+    return color
+end
+
+-- Keep unit identity separate from quest membership. A creature with
+-- no active links must never enter the item and object prose search.
+local function GetTooltipUnitQuests (source, tipStr)
+    local name, unit
+    if source.GetUnit then
+        name, unit = source:GetUnit()
     end
-    local _, unit = source:GetUnit()
-    if not CanUseValue(unit) or not unit then
-        return false
+    if not CanUseValue(unit) then
+        return nil, true
     end
+
+    -- A Classic mouseover may have a title but no unit token.
+    -- Only use mouseover when its readable name agrees with this tooltip.
+    if not unit and source == GameTooltip and tipStr and UnitName then
+        local mouseoverName = UnitName("mouseover")
+        if CanUseValue(mouseoverName) and mouseoverName == tipStr then
+            unit = "mouseover"
+        end
+    end
+    if not unit then
+        return nil, not CanUseValue(name) or name ~= nil
+    end
+
     local rawGuid = UnitGUID(unit)
-    if not CanUseValue(rawGuid) or not rawGuid then
-        return false
+    if not CanUseValue(rawGuid) or type(rawGuid) ~= "string" then
+        return nil, true
     end
-    local _, _2, _3, _4, _5, npcID = strsplit('-', rawGuid)
-    local unitQuests = npcID and Nx.Units2Quests[tonumber(npcID)]
+    local _, _, _, _, _, npcID = strsplit('-', rawGuid)
+    local links = npcID and Nx.Units2Quests and Nx.Units2Quests[tonumber(npcID)]
+    return links, true
+end
+
+function Nx.Quest:AddUnitQuestLines (tip, source, questStr, tipStr)
+    local unitQuests, isUnit = GetTooltipUnitQuests (source, tipStr)
     if not unitQuests then
-        return false
+        return false, isUnit
     end
+
     local added = false
-    for k, str in ipairs ({Nx.Split('|', unitQuests)}) do
-        local id, objn = Nx.Split(',', str)
-        id = tonumber(id)
-        objn = tonumber(objn)
-        local i, cur = self:FindCur (id)
+    for _, link in ipairs ({Nx.Split('|', unitQuests)}) do
+        local questID, objectiveIndex = Nx.Split(',', link)
+        local _, cur = self:FindCur (tonumber(questID))
         if cur then
-            local color = GetCachedDifficultyColorStr(cur.Level)
-            tip:AddLine (format ("%s %s%d %s", questStr, color, cur.Level, cur.Title))
+            local color = AddQuestHeading(tip, questStr, cur)
             added = true
-            if cur[objn] then
-                local oName, oCount = Nx.Split(':', cur[objn]);
-                if oName and oCount then
-                    tip:AddLine (format ("    |cffb0b0b0%s:%s%s", oName, color, oCount))
+            local text = cur[tonumber(objectiveIndex)]
+            if CanUseValue(text) and type(text) == "string" then
+                local label, count = Nx.Split(':', text)
+                if label and count then
+                    tip:AddLine (format ("    |cffb0b0b0%s:%s%s", label, color, count))
                 else
-                    tip:AddLine (format ("    %s%s", color, cur[objn]))
+                    tip:AddLine (format ("    %s%s", color, text))
                 end
             end
         end
     end
-    return added
+    return added, isUnit
 end
 
 function Nx.Quest:TooltipProcessUnitOnly (outputTip, sourceTip)
@@ -573,7 +599,77 @@ function Nx.Quest:TooltipProcessUnitOnly (outputTip, sourceTip)
     return self:AddUnitQuestLines (outputTip or GameTooltip, sourceTip or GameTooltip, questStr)
 end
 
-function Nx.Quest:TooltipProcess2 (stripColor, tipStr, outputTip, sourceTip)
+local function ContainsTooltipText (text, name)
+    return CanUseValue(text) and type(text) == "string" and strfind(text, name, 1, true)
+end
+
+-- Live quest text can place progress before or after the target.
+local function WithoutObjectiveCount (text)
+    text = gsub(text, "^%s*%d+%s*/%s*%d+%s+", "")
+    text = gsub(text, "%s*:?%s*%d+%s*/%s*%d+%s*$", "")
+    return text
+end
+
+-- Read the client's kill wording once. Use a sample count only to
+-- separate the localized text around the name from the progress.
+local function GetKillWording ()
+    if type(QUEST_MONSTERS_KILLED) == "string" then
+        local ok, sample = pcall(format, QUEST_MONSTERS_KILLED, "%s", 1, 2)
+        if ok then
+            local prefix, suffix = WithoutObjectiveCount(sample):match("^(.-)%%s(.*)$")
+            if prefix then
+                return prefix, suffix
+            end
+        end
+    end
+    return "", " slain"
+end
+
+local killPrefix, killSuffix = GetKillWording()
+
+local function MatchesTooltipObjective (text, name, isUnit)
+    if not ContainsTooltipText(text, name) then
+        return false
+    end
+    if not isUnit then
+        return true
+    end
+
+    -- A word boundary still matches "Thistle Bear" inside a longer name.
+    local label = WithoutObjectiveCount(text)
+    return label == name or label == killPrefix .. name .. killSuffix
+end
+
+local function AddMatchingQuestLines (self, tip, questStr, cur, name, lowerName, isUnit)
+    local added = false
+    if not isUnit and (ContainsTooltipText(cur.ObjText, name)
+            or ContainsTooltipText(cur.DescText, name)
+            or ContainsTooltipText(cur.ObjText, lowerName)
+            or ContainsTooltipText(cur.DescText, lowerName)) then
+        AddQuestHeading(tip, questStr, cur)
+        added = true
+    end
+
+    for n = 1, cur.LBCnt or 0 do
+        local text = cur[n]
+        if MatchesTooltipObjective(text, name, isUnit) then
+            if not added then
+                AddQuestHeading(tip, questStr, cur)
+                added = true
+            end
+            local color, countStart = self:CalcPercentColor (text, cur[n + 100])
+            if countStart then
+                local label = strsub (text, 1, countStart - 1)
+                tip:AddLine (format ("    |cffb0b0b0%s%s%s", label, color, strsub (text, countStart)))
+            else
+                tip:AddLine (format ("    %s%s", color, text))
+            end
+        end
+    end
+    return added
+end
+
+function Nx.Quest:TooltipProcess2 (forceMouseover, tipStr, outputTip, sourceTip)
 
     if not Nx.QInit then
         return
@@ -627,67 +723,25 @@ function Nx.Quest:TooltipProcess2 (stripColor, tipStr, outputTip, sourceTip)
         end
     end
 
-    if tipStr and #tipStr >= 5 and #tipStr < 100 and not self.TTIgnore[tipStr] then
-        tipStr = self.TTChange[tipStr] or tipStr
-        local tipStrLower = strlower (tipStr)
+    if type(tipStr) ~= "string" or #tipStr < 5 or #tipStr >= 100 or self.TTIgnore[tipStr] then
+        return
+    end
 
-        local curq = self.CurQ
-        local tipAddSuccess = self:AddUnitQuestLines (tip, source, questStr)
-        if not tipAddSuccess then
-            -- Iterate over our current quests to find matches for item objectives
-            for curi, cur in ipairs (curq) do
+    local added, isUnit = self:AddUnitQuestLines (tip, source, questStr, tipStr)
+    if added then
+        return true
+    end
 
-                if not cur.Goto then        -- Skip Goto and Party quests
-
-                    local s1 = strfind (cur.ObjText, tipStr, 1, true)
-                    if not s1 then
-                        s1 = strfind (cur.DescText, tipStr, 1, true)
-                    end
-                    if not s1 then
-                        s1 = strfind (cur.ObjText, tipStrLower, 1, true)
-                    end
-                    if not s1 then
-                        s1 = strfind (cur.DescText, tipStrLower, 1, true)
-                    end
-                    if not s1 then
-                        for n = 1, cur.LBCnt do
-                            if cur[n] then    -- V4
-                                s1 = strfind (cur[n], tipStr, 1, true)
-                                if s1 then
-                                    break
-                                end
-                            end
-                        end
-                    end
-
-                    if s1 then
-                        local color = GetCachedDifficultyColorStr(cur.Level)
-
-                        tip:AddLine (format ("%s %s%d %s", questStr, color, cur.Level, cur.Title))
-                        tipAddSuccess = true
-
-                        for n = 1, cur.LBCnt do
-                            if strfind (cur[n], tipStr, 1, true) then
-                                local color, s1 = self:CalcPercentColor (cur[n], cur[n + 100])
-                                if s1 then
-                                    local oName = strsub (cur[n], 1, s1 - 1)
-                                    tip:AddLine (format ("    |cffb0b0b0%s%s%s", oName, color, strsub (cur[n], s1)))
-                                else
-                                    tip:AddLine (format ("    %s%s", color, cur[n]))
-                                end
-                            end
-                        end
-    --                    Nx.prt ("TTProcess %s #%s", tipStr, tip:NumLines())
-                    end
-                end
-            end
-        end
-        
-        -- Return true if we added quest info so the tooltip gets resized
-        if tipAddSuccess then
-            return true
+    -- UPDATE_MOUSEOVER_UNIT can also run before a token is available.
+    isUnit = isUnit or (forceMouseover and source == GameTooltip)
+    local name = self.TTChange[tipStr] or tipStr
+    local lowerName = not isUnit and strlower(name)
+    for _, cur in ipairs (self.CurQ) do
+        if not cur.Goto and AddMatchingQuestLines(self, tip, questStr, cur, name, lowerName, isUnit) then
+            added = true
         end
     end
+    return added
 end
 
 -------------------------------------------------------------------------------
